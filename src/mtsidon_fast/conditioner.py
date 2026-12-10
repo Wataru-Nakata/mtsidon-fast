@@ -60,11 +60,31 @@ class Conditioner:
         """The most rows of `frames` frames passed at once."""
         return self.row_buckets[-1] if frames <= self.long_frames else min(self.long_rows, self.row_buckets[-1])
 
+    def _encode(self, hidden: Tensor, mask: Tensor | None) -> Tensor:
+        """The encoder layers on [R, T, H]; mask [R, T] (1 for valid frames, the padding at the end) or None.
+
+        The loop of the Hugging Face encoder's forward, written out so that the layers always get the same kind of
+        mask: recent transformers versions drop a mask without padding after looking at its values, which would
+        compile and capture a pass that ignores the mask a later replay fills in."""
+        encoder = self.model.encoder
+        attention = None
+        if mask is not None:
+            hidden = hidden.masked_fill(~mask.bool().unsqueeze(-1), 0.0)
+            # additive key-padding mask [R, 1, T, T], expanded from [R, 1, 1, T]: 0 for valid keys, the minimum else
+            attention = (1.0 - mask[:, None, None, :].to(hidden.dtype)) * torch.finfo(hidden.dtype).min
+            attention = attention.expand(-1, 1, mask.size(1), -1)
+        positions = getattr(encoder, "embed_positions", None)
+        relative = positions(hidden) if positions is not None else None
+        for layer in encoder.layers:
+            out = layer(hidden, attention_mask=attention, relative_position_embeddings=relative,
+                        conv_attention_mask=mask)
+            hidden = out[0] if isinstance(out, tuple) else out
+        return hidden
+
     def _forward(self, features: Tensor, target: Tensor, background: Tensor, mask: Tensor | None) -> Tensor:
         hidden, _ = self.model.feature_projection(features.to(self.dtype))
         hidden = self.kernels(hidden, target, background)
-        out = self.model.encoder(hidden, attention_mask=mask)[0]
-        return self.readout(out).float() * self.std + self.mean
+        return self.readout(self._encode(hidden, mask)).float() * self.std + self.mean
 
     def _bucket(self, rows: int, frames: int) -> tuple[int, int]:
         bucket = next(size for size in self.row_buckets if size >= rows)

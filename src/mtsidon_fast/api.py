@@ -167,6 +167,7 @@ class MTSidon:
 
     # ---- windows: longer inputs ----
 
+    @torch.no_grad()
     def silence_latent(self) -> Tensor:
         """[D] the raw latent of digital silence, used where no window restored a speaker: the mean over the
         interior frames of a 10 s zero waveform through the SSL-VAE encoder, with the posterior draws of MT-Sidon's
@@ -176,7 +177,7 @@ class MTSidon:
             model = _w2vbert(vae["hf_config"], read_state(self.directory, "vae.ssl_model.")).to(self.device)
             bottleneck = Bottleneck(int(vae["input_dim"]), int(vae["hidden_dim"]), int(vae["latent_dim"]))
             bottleneck.load_state_dict(read_state(self.directory, "vae.bottleneck."), strict=True)
-            bottleneck.to(self.device)
+            bottleneck.eval().requires_grad_(False).to(self.device)
             features = input_features(torch.zeros(1, SILENCE_SECONDS * SR, device=self.device))
             hidden = model(input_features=features, attention_mask=None).last_hidden_state
             mu, logvar = bottleneck(hidden)

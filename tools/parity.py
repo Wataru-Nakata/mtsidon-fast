@@ -84,6 +84,10 @@ def main():
         if "features" in d:  # one pass
             frames = frames_of(ref_wave.numel())
             features = input_features(ref_wave[None])
+            # the reference pads an odd filter-bank frame count to a pair and masks that pair: compare its valid part
+            assert frames == int(d["mask"].sum()) and frames == d["latent"].size(1)
+            d["features"], d["target"], d["background"] = (d[k][..., :frames, :] if k == "features"
+                                                           else d[k][:, :frames] for k in ("features", "target", "background"))
             entry["features_diff"] = diff(features[0], d["features"])
             probabilities = m.diarizer.offline(ref_wave)
             entry["probabilities_diff"] = diff(probabilities, d["probabilities"])
