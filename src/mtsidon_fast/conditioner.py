@@ -1,0 +1,131 @@
+"""The conditioner pass: input features and one speaker's activities -> that speaker's latents.
+
+Feature projection -> speaker kernels -> the 24 w2v-BERT 2.0 layers -> readout head -> de-normalization, with
+the w2v-bert-fast attention and convolution kernels, each layer compiled, the whole pass captured once per input
+shape as a CUDA graph and replayed.
+
+Shapes are rounded up to buckets so that a few graphs serve every input: the number of frames to a multiple of
+`frame_step` and the number of rows to the next of `row_buckets`. The added frames are masked keys (and the
+convolutions are causal), the added rows are dropped, so the valid positions do not change; MT-Sidon's public
+implementation never pads, and the two agree to rounding. With graphs=False nothing is padded.
+"""
+
+from __future__ import annotations
+
+import collections
+import math
+
+import torch
+from torch import Tensor, nn
+
+
+class Conditioner:
+    """conditioner(features [R, T, 160], target [R, T], background [R, T]) -> raw latents [R, T, D] (float32).
+
+    model: a Hugging Face Wav2Vec2BertModel with MT-Sidon's weights; kernels, readout: mtsidon_fast.modules;
+    mean, var: the latent statistics. dtype: the precision of the pass (the result is float32). graphs=False runs
+    each call eagerly at its own shape; compile=False leaves the layers uncompiled. Rows are passed
+    `rows_for(frames)` at a time: `row_buckets[-1]` for sequences of at most `long_frames` frames, at most
+    `long_rows` for longer ones (the attention's memory grows with rows * frames^2)."""
+
+    def __init__(self, model: nn.Module, kernels: nn.Module, readout: nn.Module, mean: Tensor, var: Tensor, *,
+                 dtype: torch.dtype = torch.bfloat16, device: torch.device | str = "cuda", graphs: bool = True,
+                 compile: bool = True, fast_kernels: bool = True, frame_step: int = 25,
+                 row_buckets=(1, 2, 4, 8), long_frames: int = 1500, long_rows: int = 4, max_graphs: int = 24):
+        self.device = torch.device(device)
+        self.dtype = dtype
+        model = model.eval().requires_grad_(False)
+        model.config.layerdrop = 0.0
+        if fast_kernels:
+            import w2vbert_fast
+
+            w2vbert_fast.optimize(model)
+            self.model = w2vbert_fast.optimize(model.to(self.device, dtype), compile=compile)
+        else:
+            self.model = model.to(self.device, dtype)
+        self.kernels = kernels.eval().requires_grad_(False).to(self.device, dtype)
+        self.readout = readout.eval().requires_grad_(False).to(self.device, dtype)
+        self.mean = mean.to(self.device, torch.float32)
+        self.std = torch.sqrt(var.to(self.device, torch.float32) + 1e-5)
+        self.graphs = graphs
+        self.frame_step = frame_step
+        self.row_buckets = sorted(set(row_buckets))
+        self.long_frames, self.long_rows = long_frames, long_rows
+        self.max_graphs = max_graphs
+        self.width = self.model.config.feature_projection_input_dim
+        self._graphs: collections.OrderedDict = collections.OrderedDict()
+        self._pool = None
+
+    def rows_for(self, frames: int) -> int:
+        """The most rows of `frames` frames passed at once."""
+        return self.row_buckets[-1] if frames <= self.long_frames else min(self.long_rows, self.row_buckets[-1])
+
+    def _forward(self, features: Tensor, target: Tensor, background: Tensor, mask: Tensor | None) -> Tensor:
+        hidden, _ = self.model.feature_projection(features.to(self.dtype))
+        hidden = self.kernels(hidden, target, background)
+        out = self.model.encoder(hidden, attention_mask=mask)[0]
+        return self.readout(out).float() * self.std + self.mean
+
+    def _bucket(self, rows: int, frames: int) -> tuple[int, int]:
+        bucket = next(size for size in self.row_buckets if size >= rows)
+        return bucket, self.frame_step * math.ceil(frames / self.frame_step)
+
+    def _buffers(self, rows: int, frames: int):
+        return (torch.zeros(rows, frames, self.width, device=self.device),
+                torch.zeros(rows, frames, device=self.device), torch.zeros(rows, frames, device=self.device),
+                torch.ones(rows, frames, device=self.device, dtype=torch.long))
+
+    def _entry(self, rows: int, frames: int):
+        key = (rows, frames)
+        if key in self._graphs:
+            self._graphs.move_to_end(key)
+            return self._graphs[key]
+        buffers = self._buffers(rows, frames)
+        current = torch.cuda.current_stream(self.device)
+        side = torch.cuda.Stream(self.device)
+        side.wait_stream(current)
+        with torch.cuda.stream(side), torch.no_grad():
+            for _ in range(2):  # compilation and kernel autotuning happen here, not under capture
+                self._forward(*buffers)
+        current.wait_stream(side)
+        torch.cuda.synchronize(self.device)
+        if self._pool is None:
+            self._pool = torch.cuda.graph_pool_handle()
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph, pool=self._pool):
+            output = self._forward(*buffers)
+        self._graphs[key] = (graph, buffers, output)
+        while len(self._graphs) > self.max_graphs:
+            self._graphs.popitem(last=False)
+        return self._graphs[key]
+
+    @torch.no_grad()
+    def __call__(self, features: Tensor, target: Tensor, background: Tensor, copy: bool = True) -> Tensor:
+        rows, frames, _ = features.shape
+        if target.shape != (rows, frames) or background.shape != (rows, frames):
+            raise ValueError("activities must be [rows, frames] on the features' frames")
+        most = self.rows_for(frames)
+        if rows > most:
+            return torch.cat([self(features[a:a + most], target[a:a + most], background[a:a + most])
+                              for a in range(0, rows, most)])
+        if not self.graphs:
+            return self._forward(features, target, background, None)
+        bucket, padded = self._bucket(rows, frames)
+        graph, buffers, output = self._entry(bucket, padded)
+        static_features, static_target, static_background, mask = buffers
+        static_features[:rows, :frames].copy_(features)
+        static_target[:rows, :frames].copy_(target)
+        static_background[:rows, :frames].copy_(background)
+        if padded > frames:
+            static_features[:rows, frames:].zero_()
+            static_target[:rows, frames:].zero_()
+            static_background[:rows, frames:].zero_()
+        if bucket > rows:
+            static_features[rows:].zero_()
+            static_target[rows:].zero_()
+            static_background[rows:].zero_()
+        mask.fill_(1)  # unused rows: whole sequences, so that no row has an empty key set
+        mask[:rows, frames:].zero_()
+        graph.replay()
+        output = output[:rows, :frames]
+        return output.clone() if copy else output

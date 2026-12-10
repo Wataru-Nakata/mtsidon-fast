@@ -1,0 +1,124 @@
+"""The waveform decoder: raw latents [K, T, D] -> waveforms [K, 480 T] at 24 kHz.
+
+The decoder is convolutional, with a receptive field of about 11 latent frames on each side, so a long latent is
+decoded in pieces of `chunk` frames with `context` frames on both sides where there are any, and the pieces are
+joined: every sample is the one a single decode of the whole latent gives (to rounding), whatever the length.
+Pieces of equal length are decoded together, `max_rows` at a time.
+
+backend "trt": a TensorRT engine (float16 by default) with dynamic batch and length, built on first use and
+cached under checkpoint.cache_dir(). backend "torch": the PyTorch modules, in `dtype`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+from torch import Tensor, nn
+
+from .audio import HOP
+from .modules import Decoder
+
+EXPORT_VERSION = 1  # bump whenever the exported graph changes
+DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
+
+
+@dataclass(frozen=True)
+class BuildOptions:
+    dtype: str = "float16"
+    max_rows: int = 8
+    max_frames: int = 782  # the longest piece: chunk + 2 * context
+    opt_rows: int = 4
+    opt_level: int = 3
+
+
+class _Graph(nn.Module):
+    def __init__(self, decoder: Decoder, dtype: torch.dtype):
+        super().__init__()
+        self.decoder, self.dtype = decoder, dtype
+
+    def forward(self, z: Tensor) -> Tensor:
+        return self.decoder(z.to(self.dtype)).float()
+
+
+def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
+    import copy
+
+    dtype = DTYPES[options.dtype]
+    graph = _Graph(copy.deepcopy(decoder).to(dtype), dtype).eval()
+    device = next(decoder.parameters()).device
+    latent = decoder.model[0].in_channels
+    rows = torch.export.Dim("rows", min=1, max=max(2, options.max_rows))
+    frames = torch.export.Dim("frames", min=1, max=options.max_frames)
+    z = torch.randn(2, latent, min(96, options.max_frames - 1), device=device)
+    with torch.no_grad(), contextlib.redirect_stdout(io.StringIO()):
+        torch.onnx.export(graph, (z,), path, input_names=["z"], output_names=["wave"],
+                          dynamic_shapes={"z": {0: rows, 2: frames}}, dynamo=True, verbose=False,
+                          external_data=True)
+
+
+class WaveDecoder:
+    def __init__(self, decoder: Decoder, *, backend: str = "trt", dtype: str | None = None, chunk: int = 750,
+                 context: int = 16, max_rows: int = 8, cache: Path | None = None, tag: str = "decoder",
+                 rebuild: bool = False):
+        if context < decoder.receptive:
+            raise ValueError(f"context must be at least the decoder's receptive field ({decoder.receptive} frames)")
+        self.decoder = decoder.eval().requires_grad_(False)
+        self.device = next(decoder.parameters()).device
+        self.backend, self.chunk, self.context, self.max_rows = backend, chunk, context, max_rows
+        self.latent = decoder.model[0].in_channels
+        if backend == "trt":
+            from . import trt
+
+            self.options = BuildOptions(dtype=dtype or "float16", max_rows=max_rows, max_frames=chunk + 2 * context,
+                                        opt_rows=min(4, max_rows))
+            directory = Path(cache) / tag / trt.engine_tag(EXPORT_VERSION, self.options)
+            o = self.options
+            profiles = [{"z": ((1, self.latent, 1), (o.opt_rows, self.latent, o.max_frames),
+                               (o.max_rows, self.latent, o.max_frames))}]
+            path = trt.ensure(directory, o, lambda p: export_onnx(self.decoder, p, o), profiles, o.opt_level,
+                              rebuild, "decoder")
+            self.engine = trt.Engine(path)
+        elif backend == "torch":
+            self.dtype = DTYPES[dtype or "float32"]
+            self.module = self.decoder if self.dtype == torch.float32 else \
+                __import__("copy").deepcopy(self.decoder).to(self.dtype)
+        else:
+            raise ValueError(f"backend must be 'trt' or 'torch', not {backend!r}")
+
+    def _decode(self, z: Tensor) -> Tensor:
+        """[rows, D, frames] -> [rows, samples_of(frames)] float32."""
+        if self.backend == "torch":
+            return self.module(z.to(self.dtype))[:, 0].float()
+        z = z.contiguous()
+        out = torch.empty(z.size(0), 1, self.decoder.samples_of(z.size(2)), device=z.device, dtype=torch.float32)
+        self.engine.run({"z": z}, {"wave": out})
+        return out[:, 0]
+
+    @torch.no_grad()
+    def __call__(self, latents: Tensor) -> Tensor:
+        """Raw latents [K, T, D] (float32) -> [K, 480 T] float32; the last 13 samples are zero (the decoder gives
+        480 T - 13)."""
+        rows, frames, _ = latents.shape
+        z = latents.float().transpose(1, 2)  # [K, D, T]
+        out = torch.zeros(rows, frames * HOP, device=latents.device)
+        chunk = frames if frames <= self.chunk + 2 * self.context else self.chunk  # one piece when it fits
+        pieces = []
+        for a in range(0, frames, chunk):
+            lo, hi = max(0, a - self.context), min(frames, a + chunk + self.context)
+            pieces.append((a, lo, hi))
+        by_length: dict[int, list] = {}
+        for piece in pieces:
+            by_length.setdefault(piece[2] - piece[1], []).append(piece)
+        for group in by_length.values():
+            jobs = [(k, piece) for piece in group for k in range(rows)]
+            for start in range(0, len(jobs), self.max_rows):
+                batch = jobs[start:start + self.max_rows]
+                wave = self._decode(torch.stack([z[k, :, lo:hi] for k, (_, lo, hi) in batch]))
+                for row, (k, (a, lo, hi)) in zip(wave, batch):
+                    keep = row[(a - lo) * HOP:(a - lo + min(chunk, frames - a)) * HOP]
+                    out[k, a * HOP:a * HOP + keep.numel()] = keep
+        return out

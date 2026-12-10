@@ -99,6 +99,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cases", default="all")
     parser.add_argument("--repeat", type=int, default=3, help="timed runs per case after one warm-up")
+    parser.add_argument("--only-silence", action="store_true",
+                        help="save only the raw silence latent of long recordings (silence.pt)")
     args = parser.parse_args()
     import transformers
 
@@ -116,6 +118,11 @@ def main():
               "gpu": torch.cuda.get_device_name(), "load_seconds": load_seconds,
               "ssl_attention": model.cfg.get("ssl_attention", "relative_key"), "cases": {}}
     print(json.dumps({k: v for k, v in report.items() if k != "cases"}))
+    silence = model.vae.decoder_input(infer.silence_latent(model)[None])[0]
+    torch.save({"silence": silence.float().cpu()}, args.out / "silence.pt")
+    if args.only_silence:
+        print("REFERENCE DUMP DONE")
+        return
     for case in cases(args.cases):
         raw, rate = read(case)
         wave = prepare(raw, rate)[0]
