@@ -127,10 +127,19 @@ def run(args):
     m = MTSidon.from_pretrained(args.model, diarizer=args.diarizer, **options)
     tracks, seconds, audio = {"single": [], "pairs": []}, {"single": [], "pairs": []}, {"single": 0.0, "pairs": 0.0}
     sources = {"single": [], "pairs": []}
+
+    def restore(wave, speakers):
+        """separate(), or with --given: restore() with the activities separate() used, soft or cut at 0.5."""
+        result = m.separate(wave, 16000, speakers=speakers)
+        if args.given is None:
+            return result.tracks
+        activities = result.activities if args.given == "soft" else (result.activities > 0.5).float()
+        return m.restore(wave, 16000, activities=activities).tracks
+
     for i, wave in enumerate(clean):
         torch.cuda.synchronize()
         t0 = time.perf_counter()
-        out = m.separate(wave, 16000, speakers=1).tracks
+        out = restore(wave, 1)
         seconds["single"].append(time.perf_counter() - t0)
         audio["single"] += wave.numel() / 16000
         tracks["single"].append(out)
@@ -139,7 +148,7 @@ def run(args):
         mixture, _, _ = mix(clean[i], clean[j])
         torch.cuda.synchronize()
         t0 = time.perf_counter()
-        out = m.separate(mixture, 16000, speakers=2).tracks
+        out = restore(mixture, 2)
         seconds["pairs"].append(time.perf_counter() - t0)
         audio["pairs"] += mixture.numel() / 16000
         tracks["pairs"].append(out)
@@ -235,6 +244,9 @@ def main():
     parser.add_argument("--name", default="fast")
     parser.add_argument("--options", default="{}")
     parser.add_argument("--exact", action="store_true")
+    parser.add_argument("--given", choices=("soft", "binary"), default=None,
+                        help="restore() with the diarizer's activities given, as probabilities or cut at 0.5 "
+                             "(the times then include the separate() call that produced them)")
     parser.add_argument("--clean", action="store_true", help="also score the clean utterances")
     parser.add_argument("--utterances", type=int, default=200)
     parser.add_argument("--summarize", nargs="+", default=None)
