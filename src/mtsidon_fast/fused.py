@@ -15,7 +15,7 @@ import triton.language as tl
 from torch import Tensor, nn
 
 from .modules import Decoder
-from .units import Unit
+from .units import MODES, Unit
 
 _CONFIGS = [triton.Config({"BLOCK_R": r, "BLOCK_C": c}, num_warps=w)
             for r, c, w in ((16, 32, 2), (32, 32, 4), (64, 32, 4), (128, 32, 8), (32, 64, 4), (64, 64, 8))]
@@ -150,18 +150,24 @@ class FusedDecoder(nn.Module):
     alternative is taken where it is at least MARGIN times faster, so that near-ties do not change the computation
     from one load to the next (`choices` records the outcome). calibrate=0 keeps cuDNN's own convolutions.
 
-    units: how a block's three residual units are computed in half precision. "cudnn": convolutions and Snake
-    kernels; "kernel": the tensor-core kernels of mtsidon_fast.units; "auto": per block, the kernels where they
-    are at least MARGIN times faster (timed like the convolutions)."""
+    units: how the residual units of each block are computed, one name for all blocks or one per block. "cudnn":
+    convolutions, and a Snake kernel per activation. In half precision on a GPU also the modes of
+    mtsidon_fast.units: "hybrid" (cuDNN's dilated convolution, the rest of the unit in one kernel), "kernel" and
+    "rows" (the dilated convolution in a kernel too)."""
 
     def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16, calibrate: int = 782,
-                 units: str = "auto"):
+                 units: str | tuple = "cudnn"):
         super().__init__()
-        if units not in ("auto", "kernel", "cudnn"):
-            raise ValueError(f"units: {units!r}")
         self.dtype = dtype
         layers = list(decoder.model)
+        blocks = layers[1:-3]
         device = layers[0].weight.device
+        modes = [units] * len(blocks) if isinstance(units, str) else list(units)
+        if len(modes) != len(blocks) or any(mode != "cudnn" and mode not in MODES for mode in modes):
+            raise ValueError(f"units: {units!r}")
+        if dtype != torch.float16 or device.type != "cuda":
+            modes = ["cudnn"] * len(blocks)
+        self.modes = modes
         choose = dtype != torch.float32 and calibrate > 0 and device.type == "cuda"
         self.choices: dict[str, str] = {}
 
@@ -180,25 +186,24 @@ class FusedDecoder(nn.Module):
 
         self.first = _conv2d(layers[0], dtype)
         self.ups, self.convs, self.mixes = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
+        self.kernels = nn.ModuleList()  # per block: its units as mtsidon_fast.units.Unit (none for "cudnn")
         self._tables: list[Tensor] = []
         self.plan = []  # per block: (table of its Snake, [(table, table) per residual unit])
-        self.kernels = nn.ModuleList()  # per block: its units as mtsidon_fast.units.Unit, or an empty list
         length = calibrate
-        for block in layers[1:-3]:
+        for index, block in enumerate(blocks):
             first, up, *residual = block.block
             self.ups.append(_conv2d(up, dtype))
             length *= up.stride[0]
             tables = []
             fused = nn.ModuleList()
-            if dtype == torch.float16 and units != "cudnn" and device.type == "cuda":
-                for i, unit in enumerate(residual):
-                    a, conv, b, mix = unit.block
-                    following = residual[i + 1].block[0].alpha.data if i + 1 < len(residual) else None
-                    fused.append(Unit(_conv2d(conv, dtype), _conv2d(mix, dtype), b.alpha.data, following, dtype))
-                    fused[-1].tune()
-            self.kernels.append(fused)
-            for unit in residual:
+            after = blocks[index + 1].block[0] if index + 1 < len(blocks) else layers[-3]  # the Snake after the block
+            for i, unit in enumerate(residual):
                 a, conv, b, mix = unit.block
+                if modes[index] != "cudnn":
+                    following = residual[i + 1].block[0] if i + 1 < len(residual) else after
+                    fused.append(Unit(_conv2d(conv, dtype), _conv2d(mix, dtype), b.alpha.data, following.alpha.data,
+                                      modes[index], keep=i + 1 < len(residual), dtype=dtype))
+                    fused[-1].tune()
                 conv = _conv2d(conv, dtype)
                 if conv.dilation[1] > 1:
                     conv = faster(f"convolution {len(self.convs)} ({conv.in_channels} channels, dilation "
@@ -206,24 +211,11 @@ class FusedDecoder(nn.Module):
                 self.convs.append(conv)
                 self.mixes.append(_conv2d(mix, dtype))
                 tables.append((self._table(a), self._table(b)))
+            self.kernels.append(fused)
             self.plan.append((self._table(first), tables))
         self.final = self._table(layers[-3])
         self.last = faster("last convolution", _conv2d(layers[-2], dtype), _Last, length)
         self._tune()
-        self.use = [units == "kernel" and len(fused) > 0 for fused in self.kernels]
-        if units == "auto":
-            length = calibrate
-            for index, (up, fused) in enumerate(zip(self.ups, self.kernels)):
-                length *= up.stride[1]
-                if not len(fused) or not choose:
-                    continue
-                x = torch.randn(1, up.out_channels, 1, length, device=device,
-                                dtype=dtype).contiguous(memory_format=torch.channels_last)
-                times = [_seconds(lambda v, f=f: f(index, v.clone()), x) for f in (self._units, self._units_fused)]
-                self.use[index] = times[1] * MARGIN < times[0]
-                self.choices[f"units of block {index} ({up.out_channels} channels)"] = \
-                    f"{'kernels' if self.use[index] else 'cudnn'} ({times[0] * 1e3:.2f} ms cudnn, " \
-                    f"{times[1] * 1e3:.2f} ms kernels, each with a copy of the input)"
 
     def _table(self, module: nn.Module) -> int:
         alpha = module.alpha.data.flatten().float().contiguous()
@@ -246,29 +238,30 @@ class FusedDecoder(nn.Module):
                                 dtype=self.dtype).contiguous(memory_format=torch.channels_last)
                 snake(x, alpha, self._tables[i + 1])
 
-    def _units(self, index: int, x: Tensor) -> Tensor:
-        """The residual units of block `index` on x [B, C, 1, T]: cuDNN convolutions and Snake kernels."""
+    def _block(self, index: int, x: Tensor) -> Tensor:
+        """The residual units of block `index` on its upsampled input x [B, C, 1, T], and the Snake that follows
+        the block (the next block's, or the one before the last convolution). x may be overwritten."""
+        tables = self.plan[index][1]
+        following = self.plan[index + 1][0] if index + 1 < len(self.plan) else self.final
         unit = sum(len(units) for _, units in self.plan[:index])
-        for first, second in self.plan[index][1]:
-            y = self.convs[unit](self._snake(x, first, torch.empty_like(x)))  # x is needed for the sum
-            y = self.mixes[unit](self._snake(y, second))
-            x = y.add_(x)
+        if self.modes[index] == "cudnn":
+            for first, second in tables:
+                y = self.convs[unit](self._snake(x, first, torch.empty_like(x)))  # x is needed for the sum
+                y = self.mixes[unit](self._snake(y, second))
+                x = y.add_(x)
+                unit += 1
+            return self._snake(x, following)
+        u = self._snake(x, tables[0][0], torch.empty_like(x))
+        h = None if self.modes[index] == "hybrid" else torch.empty_like(x)
+        for kernel in self.kernels[index]:
+            kernel(x, u, h, self.convs[unit])
             unit += 1
-        return x
-
-    def _units_fused(self, index: int, x: Tensor) -> Tensor:
-        """The same with the kernels of mtsidon_fast.units; x is overwritten."""
-        u = self._snake(x, self.plan[index][1][0][0], torch.empty_like(x))
-        h = torch.empty_like(x)
-        for unit in self.kernels[index]:
-            unit(x, u, h)
-        return x
+        return u
 
     @torch.no_grad()
     def forward(self, z: Tensor) -> Tensor:
         x = z.to(self.dtype).unsqueeze(2).contiguous(memory_format=torch.channels_last)
-        x = self.first(x)
-        for index, (up, (table, _)) in enumerate(zip(self.ups, self.plan)):
-            x = up(self._snake(x, table)).contiguous(memory_format=torch.channels_last)
-            x = self._units_fused(index, x) if self.use[index] else self._units(index, x)
-        return torch.tanh(self.last(self._snake(x, self.final))).squeeze(2)
+        u = self._snake(self.first(x), self.plan[0][0])
+        for index, up in enumerate(self.ups):
+            u = self._block(index, up(u).contiguous(memory_format=torch.channels_last))
+        return torch.tanh(self.last(u)).squeeze(2)

@@ -54,48 +54,68 @@ def main() -> None:
     print("multiply-adds per latent frame:", per_frame)
 
     with torch.no_grad():
-        kernel = F.FusedDecoder(module, torch.float16, units="kernel")
-        plain = F.FusedDecoder(module, torch.float16, units="cudnn")
         exact = F.FusedDecoder(module, torch.float32)
-        print("configurations:", {str(k): str(v) for k, v in {**U._conv_snake.cache, **U._mix_add.cache}.items()})
+        decoders = {"cudnn": F.FusedDecoder(module, torch.float16)}
+        for mode in U.MODES:
+            try:
+                units = ("cudnn", "cudnn", mode, mode) if mode == "rows" else mode  # rows: narrow blocks only
+                decoders[mode] = F.FusedDecoder(module, torch.float16, units=units)
+            except Exception as error:  # noqa: BLE001 - a kernel that does not compile is a result too
+                print(f"mode {mode} failed: {type(error).__name__}: {str(error)[:2000]}", flush=True)
+        for kernel in (U._conv_snake, U._conv_rows, U._mix_add):
+            print("configurations:", kernel.fn.__name__ if hasattr(kernel, "fn") else kernel,
+                  {str(k): str(v) for k, v in kernel.cache.items()}, flush=True)
         rate = 1
-        for index, up in enumerate(plain.ups):
+        for index, up in enumerate(exact.ups):
             rate *= up.stride[1]
             channels, length = up.out_channels, args.frames * rate
             x = (torch.randn(args.rows, channels, 1, length, device="cuda") * 0.3).contiguous(
                 memory_format=torch.channels_last)
-            reference = exact._units(index, x.clone())
+            reference = exact._block(index, x.clone())
             half = x.half()
-            outputs = {"cudnn": plain._units(index, half.clone()), "kernels": kernel._units_fused(index, half.clone())}
             copy = timed(lambda: half.clone())
-            entry = {"channels": channels, "length": length, "copy_ms": copy,
-                     "cudnn_ms": timed(lambda: plain._units(index, half.clone())) - copy,
-                     "kernels_ms": timed(lambda: kernel._units_fused(index, half.clone())) - copy,
-                     "snr_db": {k: snr(v.float(), reference) for k, v in outputs.items()}}
-            macs = sum(u.w.numel() + u.m.numel() for u in kernel.kernels[index]) * args.rows * length
-            entry["tflops"] = {k: 2 * macs / entry[f"{k}_ms"] / 1e9 for k in ("cudnn", "kernels")}
-            u = kernel._snake(half.clone(), plain.plan[index][1][0][0], torch.empty_like(half))
-            h = torch.empty_like(half)
-            unit = kernel.kernels[index][0]
-            entry["conv_snake_ms"] = timed(lambda: unit.conv(u, h))
-            entry["mix_add_ms"] = timed(lambda: unit.mix(h, half, torch.empty_like(half), torch.empty_like(half)))
+            macs = sum(c.weight.numel() + m.weight.numel() for c, m in zip(
+                decoders["cudnn"].convs[3 * index:3 * index + 3], decoders["cudnn"].mixes[3 * index:3 * index + 3]))
+            entry = {"channels": channels, "length": length, "copy_ms": copy, "modes": {}}
+            for mode, decoder in decoders.items():
+                if decoder.modes[index] != mode:
+                    continue
+                ms = timed(lambda: decoder._block(index, half.clone())) - copy
+                entry["modes"][mode] = {"ms": ms, "snr_db": snr(decoder._block(index, half.clone()).float(), reference),
+                                        "tflops": 2 * macs * args.rows * length / ms / 1e9}
+                if mode != "cudnn":
+                    unit = decoder.kernels[index][0]
+                    u, h = half.clone(), torch.empty_like(half)
+                    if mode != "hybrid":
+                        entry["modes"][mode]["conv_ms"] = timed(lambda: unit.conv(u, h))
+                    entry["modes"][mode]["mix_ms"] = timed(
+                        lambda: unit.mix(u, half, torch.empty_like(half), h, mode == "hybrid"))
             report["blocks"].append(entry)
             print(f"block {index} ({channels} channels, {args.rows} x {length}):", json.dumps(entry), flush=True)
-            del x, half, reference, outputs, u, h
+            del x, half, reference
 
-        auto = F.FusedDecoder(module, torch.float16)
-        print("choices:", json.dumps(auto.choices, indent=1))
-        report["choices"] = auto.choices
-        for rows, frames in ((1, 150), (1, 500), (1, 782), (args.rows, args.frames), (8, 782)):
+        print("choices:", json.dumps(decoders["cudnn"].choices, indent=1))
+        mixed = {"cudnn": decoders["cudnn"], "hybrid": decoders.get("hybrid"), "kernel": decoders.get("kernel"),
+                 "rows": decoders.get("rows")}
+        for units in (("cudnn", "hybrid", "hybrid", "hybrid"), ("cudnn", "cudnn", "hybrid", "hybrid"),
+                      ("hybrid", "hybrid", "rows", "rows"), ("cudnn", "hybrid", "hybrid", "rows")):
+            try:
+                mixed["+".join(units)] = F.FusedDecoder(module, torch.float16, units=units)
+            except Exception as error:  # noqa: BLE001
+                print(f"units {units} failed: {type(error).__name__}: {str(error)[:300]}", flush=True)
+        for rows, frames in ((1, 150), (1, 500), (1, 782), (args.rows, args.frames), (8, 782), (4, 1532), (2, 3032)):
             z = torch.randn(rows, module.model[0].in_channels, frames, device="cuda")
             reference = module(z)
             entry = {}
-            for name, decoder in (("cudnn", plain), ("kernels", kernel), ("auto", auto)):
+            for name, decoder in mixed.items():
+                if decoder is None:
+                    continue
                 ms = timed(lambda: decoder(z))
                 entry[name] = {"ms": ms, "snr_db": snr(decoder(z).float(), reference),
                                "mfu_989": 2 * per_frame * rows * frames / ms / 989e9}
             report["decodes"][f"{rows}x{frames}"] = entry
             print(f"{rows}x{frames}:", json.dumps(entry), flush=True)
+            del z, reference
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "probe_units.json").write_text(json.dumps(report, indent=1))
     print("PROBE DONE")
