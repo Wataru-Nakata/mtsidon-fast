@@ -12,9 +12,10 @@ run() {  # run <name> <extra arguments...>
         || echo "$(date -Is) quality $name failed with $?"
 }
 run exact --exact
+run fast
+run decoder_trt --options '{"decoder_backend":"trt"}'
 run bfloat16 --options '{"dtype":"bfloat16"}'
-run float16 --options '{"dtype":"float16"}'
-run float16_diarizer16 --options '{"dtype":"float16","diarizer_dtype":"float16"}'
-$PY tools/quality.py --out "$OUT" --scratch "$scratch" --summarize exact bfloat16 float16 float16_diarizer16
+run diarizer_float16 --options '{"diarizer_dtype":"float16"}'
+$PY tools/quality.py --out "$OUT" --scratch "$scratch" --summarize exact fast decoder_trt bfloat16 diarizer_float16
 rm -rf "$scratch"
 echo "$(date -Is) QUALITY SCRIPT DONE"

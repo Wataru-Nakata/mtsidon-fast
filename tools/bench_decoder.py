@@ -59,13 +59,14 @@ def main():
     backends["torch float32"] = lambda z: module(z).float()
     half = copy.deepcopy(module).half()
     backends["torch float16"] = lambda z: half(z.half()).float()
-    engines = {name: WaveDecoder(module, backend="trt", dtype=dtype, fold=fold, cache=cache_dir(), tag=tag)
-               for name, dtype, fold in (("float16", "float16", False), ("float16 folded", "float16", True),
-                                         ("float32 folded", "float32", True))}
+    engines = {name: WaveDecoder(module, backend="trt", dtype=name, cache=cache_dir(), tag=tag)
+               for name in ("float16", "float32")}
     for name, wd in engines.items():
         backends[f"tensorrt {name}"] = wd._decode
     fused = WaveDecoder(module, backend="fused", dtype="float16")
     fused32 = WaveDecoder(module, backend="fused", dtype="float32")
+    report["fused_choices"] = fused.module.choices
+    print("fused decoder's convolutions:", json.dumps(fused.module.choices, indent=1))
 
     def with_benchmark(fn, flag):
         def run(z):
@@ -76,12 +77,12 @@ def main():
                 torch.backends.cudnn.benchmark = False
         return run
 
-    backends["fused float16"] = with_benchmark(fused._decode, False)
+    backends["fused float16"] = fused._decode
     backends["fused float16, cudnn benchmark"] = with_benchmark(fused._decode, True)
-    backends["fused float32"] = with_benchmark(fused32._decode, False)
+    backends["fused float32"] = fused32._decode
     # the first call at a shape not seen before (cuDNN's algorithm choice, allocations)
     with torch.no_grad():
-        for name in ("fused float16", "fused float16, cudnn benchmark", "tensorrt float16 folded"):
+        for name in ("fused float16", "fused float16, cudnn benchmark", "tensorrt float16"):
             z = torch.randn(1, module.model[0].in_channels, 333 if "benchmark" in name else 334, device="cuda")
             torch.cuda.synchronize()
             t0 = time.perf_counter()
@@ -123,7 +124,7 @@ def main():
             self.times[name] = self.times.get(name, 0.0) + ms
 
     z = torch.randn(4, module.model[0].in_channels, 766, device="cuda")
-    for engine_name in ("float16", "float16 folded"):
+    for engine_name in ("float16",):
         wd = engines[engine_name]
         ctx = wd.engine.context()
         profiler = Profiler()

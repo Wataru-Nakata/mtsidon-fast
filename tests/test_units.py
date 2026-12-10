@@ -9,7 +9,7 @@ from mtsidon_fast import activity as act
 from mtsidon_fast.api import plan_windows
 from mtsidon_fast.audio import HOP, frames_of, input_features, prepare, resample, resampled_length
 from mtsidon_fast.decoder import WaveDecoder
-from mtsidon_fast.modules import Decoder, Snake, fold_snakes, fold_weight_norm
+from mtsidon_fast.modules import Decoder, fold_weight_norm
 
 
 def test_lengths():
@@ -131,21 +131,3 @@ def test_chunked_decoding(frames):
     assert pieces.shape == (2, frames * HOP)
     assert torch.allclose(pieces[:, :whole.size(-1)], whole, atol=1e-5)
     assert pieces[:, whole.size(-1):].abs().max() == 0
-
-
-def test_fold_snakes():
-    torch.manual_seed(0)
-    decoder = Decoder(8, 32, rates=(2, 3)).double().eval()
-    for module in decoder.modules():
-        if isinstance(module, Snake):
-            module.alpha.data = torch.empty_like(module.alpha).uniform_(0.3, 3.0) * torch.where(
-                torch.rand_like(module.alpha) < 0.2, -1.0, 1.0)
-    folded = fold_snakes(decoder).double()
-    modes = [m.mode for m in folded.modules() if isinstance(m, Snake)]
-    assert modes[0] == "unit" and modes[-1] == "alpha" and modes.count("unit") == 1 + 3 * 2 and "full" not in modes
-    z = torch.randn(2, 8, 20, dtype=torch.float64)
-    with torch.no_grad():
-        reference, out = decoder(z), folded(z)
-    assert (reference - out).abs().max() < 1e-5 * reference.abs().max()  # the fold is stored in float32
-    decoder.model[1].block[0].alpha.data[0, 3] = 1e-6  # a Snake that cannot be folded stays whole
-    assert next(m for m in fold_snakes(decoder).modules() if isinstance(m, Snake)).mode == "full"

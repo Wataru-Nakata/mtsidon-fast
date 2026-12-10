@@ -84,7 +84,7 @@ class MTSidon:
     @classmethod
     def from_pretrained(cls, path_or_repo: str | os.PathLike = DEFAULT_REPO, *,
                         diarizer: str | os.PathLike = DIARIZER_REPO, device: str = "cuda",
-                        dtype: str = "float16", decoder_backend: str = "trt", decoder_dtype: str | None = None,
+                        dtype: str = "float16", decoder_backend: str = "fused", decoder_dtype: str | None = None,
                         diarizer_backend: str = "trt", diarizer_dtype: str = "float32", graphs: bool = True,
                         compile: bool = True, fast_kernels: bool = True, revision: str | None = None,
                         rebuild: bool = False, output_device: str = "cpu") -> MTSidon:
@@ -92,7 +92,8 @@ class MTSidon:
         .nemo file, its directory or repo id; it is loaded when separate() or diarize() first needs it.
 
         dtype: the precision of the conditioner pass ("float16" by default, "bfloat16", or "float32").
-        decoder_backend "trt" (a TensorRT engine, float16 by default, built on first use) or "torch" (float32 by
+        decoder_backend "fused" (half-precision convolutions with a fused Triton kernel per Snake activation; the
+        default), "trt" (a TensorRT engine, float16 by default, built on first use) or "torch" (float32 by
         default). diarizer_backend "trt" or "torch", diarizer_dtype "float32" (default) or "float16".
         graphs: replay the conditioner pass from CUDA graphs. compile: torch.compile each w2v-BERT layer.
         fast_kernels: the w2v-bert-fast attention and convolution kernels. With dtype="float32",

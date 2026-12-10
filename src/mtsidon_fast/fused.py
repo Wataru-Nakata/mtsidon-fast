@@ -110,34 +110,69 @@ class _Last(nn.Module):
         return self.conv(x)[:, :self.outputs]
 
 
+def _seconds(module: nn.Module, x: Tensor, runs: int = 3) -> float:
+    import time
+
+    module(x)
+    best = float("inf")
+    for _ in range(runs):
+        torch.cuda.synchronize(x.device)
+        start = time.perf_counter()
+        module(x)
+        torch.cuda.synchronize(x.device)
+        best = min(best, time.perf_counter() - start)
+    return best
+
+
 class FusedDecoder(nn.Module):
     """decoder(z [B, D, T]) -> [B, 1, samples_of(T)] in `dtype`: mtsidon_fast.modules.Decoder's function.
 
-    phased: the dilations whose convolutions are computed as `Phased` (in half precision; see there)."""
+    In half precision each dilated convolution is run as cuDNN's own or as `Phased`, and the last convolution
+    with one output channel or eight, whichever is faster on this GPU: both forms are timed once here, on an input
+    of `calibrate` frames (`choices` records the outcome). calibrate=0 keeps cuDNN's own convolutions."""
 
-    def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16, phased=(3, 9), wide_last: bool = True):
+    def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16, calibrate: int = 782):
         super().__init__()
         self.dtype = dtype
-        half = dtype != torch.float32
         layers = list(decoder.model)
+        device = layers[0].weight.device
+        choose = dtype != torch.float32 and calibrate > 0 and device.type == "cuda"
+        self.choices: dict[str, str] = {}
+
+        def faster(name: str, plain: nn.Module, other, length: int) -> nn.Module:
+            if not choose:
+                return plain
+            other = other(plain)
+            x = torch.randn(1, plain.in_channels, 1, length, device=device,
+                            dtype=dtype).contiguous(memory_format=torch.channels_last)
+            with torch.no_grad():
+                times = _seconds(plain, x), _seconds(other, x)
+            self.choices[name] = f"{type(other).__name__ if times[1] < times[0] else 'cudnn'} " \
+                                 f"({times[0] * 1e3:.2f} ms cudnn, {times[1] * 1e3:.2f} ms {type(other).__name__})"
+            return other if times[1] < times[0] else plain
+
         self.first = _conv2d(layers[0], dtype)
         self.ups, self.convs, self.mixes = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
         self._tables: list[Tensor] = []
         self.plan = []  # per block: (table of its Snake, [(table, table) per residual unit])
+        length = calibrate
         for block in layers[1:-3]:
             first, up, *units = block.block
             self.ups.append(_conv2d(up, dtype))
+            length *= up.stride[0]
             tables = []
             for unit in units:
                 a, conv, b, mix = unit.block
                 conv = _conv2d(conv, dtype)
-                self.convs.append(Phased(conv) if half and conv.dilation[1] in phased else conv)
+                if conv.dilation[1] > 1:
+                    conv = faster(f"convolution {len(self.convs)} ({conv.in_channels} channels, dilation "
+                                  f"{conv.dilation[1]})", conv, Phased, length)
+                self.convs.append(conv)
                 self.mixes.append(_conv2d(mix, dtype))
                 tables.append((self._table(a), self._table(b)))
             self.plan.append((self._table(first), tables))
         self.final = self._table(layers[-3])
-        last = _conv2d(layers[-2], dtype)
-        self.last = _Last(last) if half and wide_last else last
+        self.last = faster("last convolution", _conv2d(layers[-2], dtype), _Last, length)
         self._tune()
 
     def _table(self, module: nn.Module) -> int:

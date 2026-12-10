@@ -44,6 +44,7 @@ def test_fused_decoder(frames):
     z = torch.randn(2, 8, frames, device="cuda")
     reference = decoder(z)
     out = FusedDecoder(decoder, torch.float32)(z)
+    assert out.dtype == torch.float32
     assert out.shape == reference.shape
     assert (out - reference).abs().max() < 2e-3  # float32 through a different order of operations
     half = FusedDecoder(decoder, torch.float16)(z).float()
@@ -73,3 +74,18 @@ def test_graph_replay_on_padded_shapes():
         assert replayed.shape == eager.shape == (rows, frames, 32)
         error = (replayed - eager).abs().max() / eager.abs().max()
         assert error < 1e-3, (rows, frames, float(error))
+
+
+@pytest.mark.parametrize("length", [45, 46, 1000])
+def test_phased_convolution(length):
+    from mtsidon_fast.fused import Phased, _Last
+
+    torch.manual_seed(0)
+    conv = torch.nn.Conv2d(16, 24, (1, 7), dilation=(1, 9), padding=(0, 27)).cuda().to(memory_format=torch.channels_last)
+    x = torch.randn(3, 16, 1, length, device="cuda").contiguous(memory_format=torch.channels_last)
+    with torch.no_grad():
+        reference, out = conv(x), Phased(conv)(x)
+        assert out.shape == reference.shape and out.is_contiguous(memory_format=torch.channels_last)
+        assert (out - reference).abs().max() < 1e-5
+        last = torch.nn.Conv2d(16, 1, (1, 7), padding=(0, 3)).cuda().to(memory_format=torch.channels_last)
+        assert (_Last(last)(x) - last(x)).abs().max() < 1e-5

@@ -2,7 +2,8 @@
 
     python tools/probe_decoder.py --out <dir> [--rows 4 --frames 766]
 
-For each convolution: channels last and channels first, float16 and float32, with and without cuDNN's benchmark.
+For each convolution: channels last and channels first, float16 and float32, with and without cuDNN's benchmark,
+and the forms mtsidon_fast.fused chooses between.
 """
 
 from __future__ import annotations
@@ -48,14 +49,14 @@ def main():
     module = module.cuda().eval().requires_grad_(False)
     z = torch.randn(args.rows, module.model[0].in_channels, args.frames, device="cuda")
     reference = module(z)
-    for phased in ((3, 9), (9,)):
-        candidate = F.FusedDecoder(module, torch.float16, phased=phased)
-        error = float((candidate(z).float() - reference).abs().max())
-        print(f"phased {phased}: whole decode {timed(lambda: candidate(z)):.2f} ms, max error {error:.4f}", flush=True)
-        for rows, frames in ((1, 150), (1, 500), (1, 782), (8, 782)):
-            small = torch.randn(rows, module.model[0].in_channels, frames, device="cuda")
-            print(f"   {rows}x{frames}: {timed(lambda: candidate(small)):.2f} ms", flush=True)
-    decoder = F.FusedDecoder(module, torch.float16, phased=(), wide_last=False)
+    candidate = F.FusedDecoder(module, torch.float16)
+    print("choices:", json.dumps(candidate.choices, indent=1))
+    error = float((candidate(z).float() - reference).abs().max())
+    print(f"whole decode {timed(lambda: candidate(z)):.2f} ms, max error {error:.4f}", flush=True)
+    for rows, frames in ((1, 150), (1, 500), (1, 782), (8, 782)):
+        small = torch.randn(rows, module.model[0].in_channels, frames, device="cuda")
+        print(f"   {rows}x{frames}: {timed(lambda: candidate(small)):.2f} ms", flush=True)
+    decoder = F.FusedDecoder(module, torch.float16, calibrate=0)
 
     # record every convolution's and Snake's input during one decode
     records = []

@@ -53,25 +53,14 @@ class Bottleneck(nn.Module):
 
 
 class Snake(nn.Module):
-    """x + sin(alpha x)^2 / alpha, per channel.
-
-    mode "full" is that function. fold_snakes moves the constants into the neighbouring convolutions where it can:
-    "alpha" computes u + sin(u)^2 with u = alpha x (the division is in the next convolution's weights), "unit"
-    computes x + sin(x)^2 (the multiplication is in the previous convolution's weights too)."""
-
-    mode = "full"
+    """x + sin(alpha x)^2 / alpha, per channel."""
 
     def __init__(self, channels: int):
         super().__init__()
         self.alpha = nn.Parameter(torch.ones(1, channels, 1))
 
     def forward(self, x: Tensor) -> Tensor:
-        if self.mode == "full":
-            return x + (self.alpha + 1e-9).reciprocal() * torch.sin(self.alpha * x).pow(2)
-        if self.mode == "alpha":
-            x = self.alpha * x
-        s = torch.sin(x)
-        return x + s * s
+        return x + (self.alpha + 1e-9).reciprocal() * torch.sin(self.alpha * x).pow(2)
 
 
 class ResidualUnit(nn.Module):
@@ -144,44 +133,3 @@ def fold_weight_norm(state: dict[str, Tensor]) -> dict[str, Tensor]:
         else:
             out[key] = value
     return out
-
-
-def fold_snakes(decoder: Decoder, smallest: float = 1e-3) -> Decoder:
-    """A copy of the decoder that computes the same function with fewer elementwise operations: each Snake's
-    1 / alpha goes into the weights of the convolution that reads it, and its alpha into the convolution that
-    feeds it when the Snake is that convolution's only reader (the first Snake of the decoder and the second of
-    every residual unit; the others read a residual sum). The products are taken in float64. A Snake with an
-    |alpha| below `smallest` is left as it is."""
-    import copy
-
-    decoder = copy.deepcopy(decoder).double()
-
-    def reader(conv: nn.Module, alpha: Tensor) -> None:  # the convolution's input channels, divided by alpha
-        r = (alpha.flatten() + 1e-9).reciprocal()
-        conv.weight.data *= r[:, None, None] if isinstance(conv, nn.ConvTranspose1d) else r[None, :, None]
-
-    def feeder(conv: nn.Module, alpha: Tensor) -> None:  # the convolution's output channels, times alpha
-        a = alpha.flatten()
-        conv.weight.data *= a[None, :, None] if isinstance(conv, nn.ConvTranspose1d) else a[:, None, None]
-        conv.bias.data *= a
-
-    def fold(snake: Snake, after: nn.Module, before: nn.Module | None) -> None:
-        if float(snake.alpha.abs().min()) < smallest:
-            return
-        reader(after, snake.alpha.data)
-        if before is not None:
-            feeder(before, snake.alpha.data)
-        snake.mode = "alpha" if before is None else "unit"
-
-    layers = list(decoder.model)
-    previous = layers[0]  # the first convolution: read by the first block's Snake only
-    for block in layers[1:-3]:
-        snake, up, *units = block.block
-        fold(snake, up, previous)
-        previous = None  # the next blocks' first Snakes read a residual sum
-        for unit in units:
-            first, conv, second, mix = unit.block
-            fold(first, conv, None)
-            fold(second, mix, conv)
-    fold(layers[-3], layers[-2], None)
-    return decoder.float()

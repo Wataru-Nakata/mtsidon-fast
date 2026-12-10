@@ -5,9 +5,10 @@ decoded in pieces of `chunk` frames with `context` frames on both sides where th
 joined: every sample is the one a single decode of the whole latent gives (to rounding), whatever the length.
 Pieces of equal length are decoded together, `max_rows` at a time.
 
-backend "trt": a TensorRT engine (float16 by default) with dynamic batch and length, built on first use and
-cached under checkpoint.cache_dir(). backend "fused": PyTorch convolutions with a fused Triton kernel per Snake
-activation (mtsidon_fast.fused; float16 by default). backend "torch": the PyTorch modules, in `dtype`.
+backend "fused" (the default): PyTorch convolutions in half precision with one fused Triton kernel per Snake
+activation (mtsidon_fast.fused). backend "trt": a TensorRT engine (float16 by default) with dynamic batch and
+length, built on first use and cached under checkpoint.cache_dir(). backend "torch": the PyTorch modules, in
+`dtype` (float32 by default).
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import torch
 from torch import Tensor, nn
 
 from .audio import HOP
-from .modules import Decoder, fold_snakes
+from .modules import Decoder
 
 EXPORT_VERSION = 3  # bump whenever the exported graph changes
 DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
@@ -30,7 +31,6 @@ DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch
 @dataclass(frozen=True)
 class BuildOptions:
     dtype: str = "float16"
-    fold: bool = True  # the Snake activations' constants folded into the convolutions (modules.fold_snakes)
     max_rows: int = 8
     max_frames: int = 782  # the longest piece: chunk + 2 * context
     opt_rows: int = 4
@@ -50,7 +50,7 @@ def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
     import copy
 
     dtype = DTYPES[options.dtype]
-    graph = _Graph((fold_snakes(decoder) if options.fold else copy.deepcopy(decoder)).to(dtype), dtype).eval()
+    graph = _Graph(copy.deepcopy(decoder).to(dtype), dtype).eval()
     device = next(decoder.parameters()).device
     latent = decoder.model[0].in_channels
     rows = torch.export.Dim("rows", min=1, max=max(2, options.max_rows))
@@ -63,9 +63,9 @@ def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
 
 
 class WaveDecoder:
-    def __init__(self, decoder: Decoder, *, backend: str = "trt", dtype: str | None = None, fold: bool = True,
-                 chunk: int = 750, context: int = 16, max_rows: int = 8, cache: Path | None = None,
-                 tag: str = "decoder", rebuild: bool = False):
+    def __init__(self, decoder: Decoder, *, backend: str = "fused", dtype: str | None = None, chunk: int = 750,
+                 context: int = 16, max_rows: int = 8, cache: Path | None = None, tag: str = "decoder",
+                 rebuild: bool = False):
         if context < decoder.receptive:
             raise ValueError(f"context must be at least the decoder's receptive field ({decoder.receptive} frames)")
         self.decoder = decoder.eval().requires_grad_(False)
@@ -76,7 +76,7 @@ class WaveDecoder:
             from . import trt
 
             dtype = dtype or "float16"
-            self.options = BuildOptions(dtype=dtype, fold=fold, max_rows=max_rows, max_frames=chunk + 2 * context,
+            self.options = BuildOptions(dtype=dtype, max_rows=max_rows, max_frames=chunk + 2 * context,
                                         opt_rows=min(4, max_rows))
             directory = Path(cache) / tag / trt.engine_tag(EXPORT_VERSION, self.options)
             o = self.options
