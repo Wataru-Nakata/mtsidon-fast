@@ -53,13 +53,19 @@ class Bottleneck(nn.Module):
 
 
 class Snake(nn.Module):
-    """x + sin(alpha x)^2 / alpha, per channel."""
+    """x + sin(alpha x)^2 / alpha, per channel. wide: computed in float32 whatever the input's precision (the
+    argument of the sine loses most of its bits in half precision), with the result cast back."""
+
+    wide = False
 
     def __init__(self, channels: int):
         super().__init__()
         self.alpha = nn.Parameter(torch.ones(1, channels, 1))
 
     def forward(self, x: Tensor) -> Tensor:
+        if self.wide and x.dtype != torch.float32:
+            y = x.float()
+            return (y + (self.alpha + 1e-9).reciprocal() * torch.sin(self.alpha * y).pow(2)).to(x.dtype)
         return x + (self.alpha + 1e-9).reciprocal() * torch.sin(self.alpha * x).pow(2)
 
 
@@ -133,3 +139,17 @@ def fold_weight_norm(state: dict[str, Tensor]) -> dict[str, Tensor]:
         else:
             out[key] = value
     return out
+
+
+def with_precision(decoder: Decoder, dtype: torch.dtype, wide_snake: bool = False) -> Decoder:
+    """A copy of the decoder with its convolutions in `dtype`; wide_snake keeps the Snake activations in float32."""
+    import copy
+
+    decoder = copy.deepcopy(decoder)
+    for module in decoder.modules():
+        if isinstance(module, Snake):
+            module.wide = wide_snake
+            module.to(torch.float32 if wide_snake else dtype)
+        elif isinstance(module, (nn.Conv1d, nn.ConvTranspose1d)):
+            module.to(dtype)
+    return decoder

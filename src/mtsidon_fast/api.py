@@ -85,6 +85,7 @@ class MTSidon:
     def from_pretrained(cls, path_or_repo: str | os.PathLike = DEFAULT_REPO, *,
                         diarizer: str | os.PathLike = DIARIZER_REPO, device: str = "cuda",
                         dtype: str = "bfloat16", decoder_backend: str = "trt", decoder_dtype: str | None = None,
+                        decoder_snake_float32: bool = False,
                         diarizer_backend: str = "trt", diarizer_dtype: str = "float32", graphs: bool = True,
                         compile: bool = True, fast_kernels: bool = True, revision: str | None = None,
                         rebuild: bool = False, output_device: str = "cpu") -> MTSidon:
@@ -114,7 +115,8 @@ class MTSidon:
         decoder_state = fold_weight_norm(read_state(directory, "vae.decoder."))
         module = Decoder(int(vae["latent_dim"]), int(vae["decoder_channels"]), vae.get("decoder_rates", (8, 5, 4, 3)))
         module.load_state_dict(decoder_state, strict=True)
-        decoder = WaveDecoder(module.to(device), backend=decoder_backend, dtype=decoder_dtype, cache=cache_dir(),
+        decoder = WaveDecoder(module.to(device), backend=decoder_backend, dtype=decoder_dtype,
+                              snake_float32=decoder_snake_float32, cache=cache_dir(),
                               tag=f"decoder-{digest(decoder_state)}", rebuild=rebuild)
         options = {"path": diarizer, "backend": diarizer_backend, "dtype": diarizer_dtype, "device": device,
                    "cache": cache_dir(), "rebuild": rebuild}

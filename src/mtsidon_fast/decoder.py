@@ -20,15 +20,16 @@ import torch
 from torch import Tensor, nn
 
 from .audio import HOP
-from .modules import Decoder
+from .modules import Decoder, with_precision
 
-EXPORT_VERSION = 1  # bump whenever the exported graph changes
+EXPORT_VERSION = 2  # bump whenever the exported graph changes
 DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
 
 
 @dataclass(frozen=True)
 class BuildOptions:
     dtype: str = "float16"
+    snake_float32: bool = False  # the Snake activations in float32 inside a half-precision engine
     max_rows: int = 8
     max_frames: int = 782  # the longest piece: chunk + 2 * context
     opt_rows: int = 4
@@ -45,10 +46,8 @@ class _Graph(nn.Module):
 
 
 def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
-    import copy
-
     dtype = DTYPES[options.dtype]
-    graph = _Graph(copy.deepcopy(decoder).to(dtype), dtype).eval()
+    graph = _Graph(with_precision(decoder, dtype, options.snake_float32), dtype).eval()
     device = next(decoder.parameters()).device
     latent = decoder.model[0].in_channels
     rows = torch.export.Dim("rows", min=1, max=max(2, options.max_rows))
@@ -61,9 +60,9 @@ def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
 
 
 class WaveDecoder:
-    def __init__(self, decoder: Decoder, *, backend: str = "trt", dtype: str | None = None, chunk: int = 750,
-                 context: int = 16, max_rows: int = 8, cache: Path | None = None, tag: str = "decoder",
-                 rebuild: bool = False):
+    def __init__(self, decoder: Decoder, *, backend: str = "trt", dtype: str | None = None,
+                 snake_float32: bool = False, chunk: int = 750, context: int = 16, max_rows: int = 8,
+                 cache: Path | None = None, tag: str = "decoder", rebuild: bool = False):
         if context < decoder.receptive:
             raise ValueError(f"context must be at least the decoder's receptive field ({decoder.receptive} frames)")
         self.decoder = decoder.eval().requires_grad_(False)
@@ -73,8 +72,9 @@ class WaveDecoder:
         if backend == "trt":
             from . import trt
 
-            self.options = BuildOptions(dtype=dtype or "float16", max_rows=max_rows, max_frames=chunk + 2 * context,
-                                        opt_rows=min(4, max_rows))
+            dtype = dtype or "float16"
+            self.options = BuildOptions(dtype=dtype, snake_float32=snake_float32 and dtype != "float32",
+                                        max_rows=max_rows, max_frames=chunk + 2 * context, opt_rows=min(4, max_rows))
             directory = Path(cache) / tag / trt.engine_tag(EXPORT_VERSION, self.options)
             o = self.options
             profiles = [{"z": ((1, self.latent, 1), (o.opt_rows, self.latent, o.max_frames),
@@ -85,7 +85,7 @@ class WaveDecoder:
         elif backend == "torch":
             self.dtype = DTYPES[dtype or "float32"]
             self.module = self.decoder if self.dtype == torch.float32 else \
-                __import__("copy").deepcopy(self.decoder).to(self.dtype)
+                with_precision(self.decoder, self.dtype, snake_float32)
         else:
             raise ValueError(f"backend must be 'trt' or 'torch', not {backend!r}")
 
