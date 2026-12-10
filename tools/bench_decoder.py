@@ -62,7 +62,7 @@ def main():
     torch.backends.cudnn.benchmark = True
     engines = {name: WaveDecoder(module, backend="trt", dtype=dtype, snake_float32=wide, cache=cache_dir(), tag=tag)
                for name, dtype, wide in (("float16", "float16", False), ("float16, snake float32", "float16", True),
-                                         ("bfloat16", "bfloat16", False), ("float32", "float32", False))}
+                                         ("float32", "float32", False))}  # TensorRT has no bfloat16 deconvolution
     for name, wd in engines.items():
         backends[f"tensorrt {name}"] = wd._decode
     # a real latent, for the precision of each backend against float32 PyTorch

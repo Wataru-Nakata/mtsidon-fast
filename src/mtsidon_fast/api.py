@@ -152,6 +152,12 @@ class MTSidon:
             return self.diarizer.offline(wave).to(self.output_device)
         return self.diarizer.streaming(wave[:wave.numel() // HOP * HOP]).to(self.output_device)
 
+    def _finite(self, latents: Tensor) -> Tensor:
+        if not bool(torch.isfinite(latents).all()):
+            raise FloatingPointError(f"the conditioner pass overflowed in {self.conditioner.dtype}; "
+                                     "load the model with dtype='bfloat16' or 'float32'")
+        return latents
+
     # ---- one pass: inputs of at most 120 s ----
 
     def _restore_once(self, wave: Tensor, target: Tensor, background: Tensor) -> Tensor:
@@ -160,7 +166,7 @@ class MTSidon:
         if rows == 0:
             return torch.zeros(0, wave.numel(), device=self.device)
         features = input_features(wave[None])
-        latents = self.conditioner(features.expand(rows, -1, -1), target, background)
+        latents = self._finite(self.conditioner(features.expand(rows, -1, -1), target, background))
         waves = self.decoder(latents)
         samples = wave.numel()
         if waves.size(-1) >= samples:
@@ -215,7 +221,7 @@ class MTSidon:
                 del cached[w]
             out = self.conditioner(torch.stack([cached[w] for w, _, _, _ in batch]),
                                    torch.stack([t for _, _, t, _ in batch]), torch.stack([b for _, _, _, b in batch]))
-            for (w, key, _, _), latent in zip(batch, out):
+            for (w, key, _, _), latent in zip(batch, self._finite(out)):
                 latents[(w, key)] = latent
         bounds = []
         for k, start in enumerate(starts):
