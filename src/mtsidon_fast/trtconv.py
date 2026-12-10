@@ -9,11 +9,16 @@ so that nothing is copied on either side.
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 import numpy as np
 import torch
 from torch import Tensor, nn
 
 from . import trt as helpers
+
+VERSION = 1  # of the engines built here: raise it when `build` changes
 
 
 def build(conv: nn.Module, rows: tuple[int, int, int], length: tuple[int, int, int], opt_level: int = 3,
@@ -61,7 +66,7 @@ class TrtConv(nn.Module):
     outside rows x length (each (min, opt, max)) are run by `fallback`, conv itself unless given."""
 
     def __init__(self, conv: nn.Module, rows: tuple[int, int, int], length: tuple[int, int, int],
-                 fallback: nn.Module | None = None, serialized: bytes | None = None):
+                 fallback: nn.Module | None = None, cache: Path | None = None, name: str = "conv"):
         super().__init__()
         if conv.in_channels % 8 or conv.out_channels % 8 or conv.groups != 1:
             raise ValueError("channel counts must be multiples of 8, in one group")
@@ -72,9 +77,26 @@ class TrtConv(nn.Module):
         self.dilation = conv.dilation[1]
         self.extra = conv.output_padding[1] if self.transposed else 0
         self.rows, self.length = rows, length
-        self.serialized = build(conv, rows, length) if serialized is None else serialized
         trt = helpers._trt()
-        self.engine = helpers.runtime().deserialize_cuda_engine(self.serialized)
+        path = None
+        if cache is not None:  # an engine is for one GPU model, TensorRT version, set of weights and shape range
+            key = hashlib.sha1()
+            for part in (conv.weight, conv.bias):
+                key.update(part.detach().float().cpu().numpy().tobytes())
+            key.update(repr((type(conv).__name__, conv.stride, conv.padding, conv.dilation, rows, length,
+                             torch.cuda.get_device_name(), trt.__version__, VERSION)).encode())
+            path = Path(cache) / f"{name}-{key.hexdigest()[:16]}.engine"
+        self.engine = None
+        if path is not None and path.exists():
+            self.engine = helpers.runtime().deserialize_cuda_engine(path.read_bytes())
+        if self.engine is None:
+            serialized = build(conv, rows, length)
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                scratch = path.with_suffix(f".{id(self)}.tmp")
+                scratch.write_bytes(serialized)
+                scratch.replace(path)
+            self.engine = helpers.runtime().deserialize_cuda_engine(serialized)
         if self.engine is None:
             raise RuntimeError("failed to deserialize a convolution engine")
         self.scratch = torch.empty(max(self.engine.device_memory_size_v2, 1), dtype=torch.uint8, device="cuda")

@@ -16,7 +16,7 @@ from torch import Tensor, nn
 
 from .modules import Decoder
 from . import units
-from .units import MODES, Unit, _sin2
+from .units import Unit, _sin2
 
 _CONFIGS = [triton.Config({"BLOCK_R": r, "BLOCK_C": c}, num_warps=w)
             for r, c, w in ((16, 32, 2), (32, 32, 4), (64, 32, 4), (128, 32, 8), (32, 64, 4), (64, 64, 8))]
@@ -161,22 +161,23 @@ class FusedDecoder(nn.Module):
     from one load to the next (`choices` records the outcome). calibrate=0 keeps cuDNN's own convolutions.
 
     units: how the residual units of each block are computed, one name for all blocks or one per block. "cudnn":
-    convolutions, and a Snake kernel per activation. In half precision on a GPU also the modes of
-    mtsidon_fast.units: "hybrid" (cuDNN's dilated convolution, the rest of the unit in one kernel), "kernel" and
-    "rows" (the dilated convolution in a kernel too).
+    convolutions, and a Snake kernel per activation. "kernel" (half precision on a GPU only): everything after a
+    unit's dilated convolution in one kernel (mtsidon_fast.units).
 
     engines: (rows, frames), the most rows and latent frames of a decode, to run the upsampling and the dilated
-    convolutions as TensorRT engines (mtsidon_fast.trtconv; half precision on a GPU only), built here."""
+    convolutions of the blocks `engine_blocks` (all by default) as TensorRT engines (mtsidon_fast.trtconv; half
+    precision on a GPU only). They are built here, or read from the directory `cache` when it has them."""
 
     def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16, calibrate: int = 782,
-                 units: str | tuple = "cudnn", engines: tuple[int, int] | None = None):
+                 units: str | tuple = "cudnn", engines: tuple[int, int] | None = None,
+                 engine_blocks: tuple[int, ...] | None = None, cache=None):
         super().__init__()
         self.dtype = dtype
         layers = list(decoder.model)
         blocks = layers[1:-3]
         device = layers[0].weight.device
         modes = [units] * len(blocks) if isinstance(units, str) else list(units)
-        if len(modes) != len(blocks) or any(mode != "cudnn" and mode not in MODES for mode in modes):
+        if len(modes) != len(blocks) or any(mode not in ("cudnn", "kernel") for mode in modes):
             raise ValueError(f"units: {units!r}")
         if dtype != torch.float16 or device.type != "cuda":
             modes = ["cudnn"] * len(blocks)
@@ -214,9 +215,8 @@ class FusedDecoder(nn.Module):
                 a, conv, b, mix = unit.block
                 if modes[index] != "cudnn":
                     following = residual[i + 1].block[0] if i + 1 < len(residual) else after
-                    fused.append(Unit(_conv2d(conv, dtype), _conv2d(mix, dtype), b.alpha.data, following.alpha.data,
-                                      modes[index], keep=i + 1 < len(residual), dtype=dtype))
-                    fused[-1].tune()
+                    fused.append(Unit(_conv2d(mix, dtype), b.alpha.data, following.alpha.data,
+                                      keep=i + 1 < len(residual), dtype=dtype))
                 conv = _conv2d(conv, dtype)
                 if conv.dilation[1] > 1:
                     conv = faster(f"convolution {len(self.convs)} ({conv.in_channels} channels, dilation "
@@ -239,16 +239,19 @@ class FusedDecoder(nn.Module):
             rows = (1, min(4, most_rows), most_rows)
             rate, unit = 1, 0
             for index, up in enumerate(self.ups):
+                use = engine_blocks is None or index in engine_blocks
                 frames = tuple(n * rate for n in (1, min(calibrate or most_frames, most_frames), most_frames))
-                self.ups[index] = TrtConv(up, rows, frames)
+                if use:
+                    self.ups[index] = TrtConv(up, rows, frames, cache=cache, name=f"up{index}")
                 rate *= up.stride[1]
-                # an upsampled length is a few samples short of frames * rate: leave the bounds wide
+                # an upsampled length is a few samples short of frames * rate: the bounds are wide enough
                 frames = tuple(n * rate for n in (1, min(calibrate or most_frames, most_frames), most_frames))
                 for _ in self.plan[index][1]:
                     conv = self.convs[unit]
-                    plain = conv if isinstance(conv, nn.Conv2d) else None
-                    source = plain if plain is not None else _dilated(conv)
-                    self.convs[unit] = TrtConv(source, rows, (1, frames[1], frames[2]), fallback=conv)
+                    if use:
+                        source = conv if isinstance(conv, nn.Conv2d) else _dilated(conv)
+                        self.convs[unit] = TrtConv(source, rows, (1, frames[1], frames[2]), fallback=conv,
+                                                   cache=cache, name=f"conv{unit}")
                     unit += 1
 
     def _table(self, module: nn.Module) -> int:
@@ -286,9 +289,8 @@ class FusedDecoder(nn.Module):
                 unit += 1
             return self._snake(x, following)
         u = self._snake(x, tables[0][0], torch.empty_like(x))
-        h = None if self.modes[index] == "hybrid" else torch.empty_like(x)
         for kernel in self.kernels[index]:
-            kernel(x, u, h, self.convs[unit])
+            kernel(self.convs[unit](u), x, u)
             unit += 1
         return u
 

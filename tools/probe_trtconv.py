@@ -1,5 +1,5 @@
 """The decoder's convolutions as one-layer TensorRT engines (mtsidon_fast.trtconv) against cuDNN: each
-convolution alone, the tensor formats TensorRT chose, and whole decodes with the units' kernels.
+convolution alone, and the tensor formats TensorRT chose. Whole decodes: tools/probe_fused.py.
 
     python tools/probe_trtconv.py --out outputs/trtconv [--rows 4 --frames 766]
 """
@@ -14,7 +14,6 @@ import torch
 
 from mtsidon_fast import fused as F
 from mtsidon_fast.checkpoint import read_config, read_state, resolve
-from mtsidon_fast.flops import decoder_per_frame
 from mtsidon_fast.modules import Decoder, fold_weight_norm
 from mtsidon_fast.trtconv import TrtConv
 
@@ -48,8 +47,7 @@ def main() -> None:
     module = Decoder(int(vae["latent_dim"]), int(vae["decoder_channels"]), vae.get("decoder_rates", (8, 5, 4, 3)))
     module.load_state_dict(fold_weight_norm(read_state(directory, "vae.decoder.")), strict=True)
     module = module.cuda().eval().requires_grad_(False)
-    per_frame = decoder_per_frame(module)
-    report = {"gpu": torch.cuda.get_device_name(), "rows": args.rows, "frames": args.frames, "ops": [], "decodes": {}}
+    report = {"gpu": torch.cuda.get_device_name(), "rows": args.rows, "frames": args.frames, "ops": []}
 
     with torch.no_grad():
         plain = F.FusedDecoder(module, torch.float16)
@@ -94,29 +92,6 @@ def main() -> None:
                 print(json.dumps(entry), flush=True)
                 del x, half, want
 
-        decoders = {"cudnn": plain}
-        for name, options in (("hybrid", dict(units="hybrid")),
-                              ("trt convolutions", dict(engines=(8, 3100))),
-                              ("trt convolutions, hybrid", dict(units="hybrid", engines=(8, 3100))),
-                              ("trt convolutions, hybrid below 768", dict(units=("cudnn", "hybrid", "hybrid", "hybrid"),
-                                                                           engines=(8, 3100)))):
-            try:
-                t0 = time.time()
-                decoders[name] = F.FusedDecoder(module, torch.float16, **options)
-                print(f"built {name} in {time.time() - t0:.1f} s", flush=True)
-            except Exception as error:  # noqa: BLE001 - a build failure is a result too
-                print(f"{name} failed: {type(error).__name__}: {str(error)[:1500]}", flush=True)
-        for rows, frames in ((1, 150), (1, 500), (1, 782), (args.rows, args.frames), (8, 782), (4, 1532), (2, 3032)):
-            z = torch.randn(rows, module.model[0].in_channels, frames, device="cuda")
-            reference = module(z)
-            entry = {}
-            for name, decoder in decoders.items():
-                ms = timed(lambda: decoder(z), 5)
-                entry[name] = {"ms": ms, "snr_db": snr(decoder(z).float(), reference),
-                               "mfu_989": 2 * per_frame * rows * frames / ms / 989e9}
-            report["decodes"][f"{rows}x{frames}"] = entry
-            print(f"{rows}x{frames}:", json.dumps(entry), flush=True)
-            del z, reference
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "probe_trtconv.json").write_text(json.dumps(report, indent=1))
     print("PROBE DONE")

@@ -65,17 +65,18 @@ def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
 
 class WaveDecoder:
     def __init__(self, decoder: Decoder, *, backend: str = "fused", dtype: str | None = None,
-                 chunk: int | None = None, context: int = 16, max_rows: int = 8, budget: int = 6400,
+                 chunk: int = 750, context: int = 16, max_rows: int = 8, budget: int = 3200,
                  cache: Path | None = None, tag: str = "decoder", rebuild: bool = False, units="cudnn",
-                 engines: bool = False):
+                 engines: bool = False, engine_blocks: tuple[int, ...] | None = None):
         if context < decoder.receptive:
             raise ValueError(f"context must be at least the decoder's receptive field ({decoder.receptive} frames)")
-        if chunk is None:  # longer pieces repeat less context; the TensorRT engine is built for one size of piece
-            chunk = 3000 if backend == "fused" else 750
         self.decoder = decoder.eval().requires_grad_(False)
         self.device = next(decoder.parameters()).device
         self.backend, self.chunk, self.context, self.max_rows = backend, chunk, context, max_rows
-        self.budget = max(budget, chunk + 2 * context)  # the most frames decoded at once, over all rows
+        # The most frames decoded at once, over all rows. Per frame, about 3,000 frames at a time is the fastest
+        # (4 x 766: 5.1 us, 8 x 782 or 2 x 3,032: 5.4 to 5.6 us), so longer pieces would give back what they save
+        # in repeated context.
+        self.budget = max(budget, chunk + 2 * context)
         self.latent = decoder.model[0].in_channels
         self.per_frame = decoder_per_frame(decoder)  # multiply-adds per latent frame (flops.py)
         self.flops = 0  # of the calls so far
@@ -97,7 +98,9 @@ class WaveDecoder:
 
             self.dtype = DTYPES[dtype or "float16"]
             self.module = FusedDecoder(self.decoder, self.dtype, units=units,
-                                       engines=(max_rows, chunk + 2 * context) if engines else None)
+                                       engines=(max_rows, chunk + 2 * context) if engines else None,
+                                       engine_blocks=engine_blocks,
+                                       cache=Path(cache) / tag / "convolutions" if cache is not None else None)
         elif backend == "torch":
             import copy
 
