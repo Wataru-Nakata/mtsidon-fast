@@ -857,6 +857,7 @@ dependencies = [
     { name = "torch" },
     { name = "transformers", version = "5.20.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "transformers", version = "5.27.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "triton" },
     { name = "w2vbert-fast" },
 ]
 
@@ -878,6 +879,7 @@ requires-dist = [
     { name = "tensorrt", specifier = ">=10.16" },
     { name = "torch", specifier = ">=2.10" },
     { name = "transformers", specifier = ">=4.46" },
+    { name = "triton", specifier = ">=3.0" },
     { name = "w2vbert-fast", git = "https://github.com/Wataru-Nakata/w2v-bert-fast" },
 ]
 

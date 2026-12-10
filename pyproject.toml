@@ -15,6 +15,8 @@ dependencies = [
     # the decoder and diarizer engines; imported lazily, so backend="torch" also works where TensorRT is missing
     "tensorrt>=10.16",
     "transformers>=4.46",
+    # the decoder's Snake kernel (w2vbert-fast needs it too)
+    "triton>=3.0",
     "w2vbert-fast @ git+https://github.com/Wataru-Nakata/w2v-bert-fast",
     "nemotron-diar-trt @ git+https://github.com/Wataru-Nakata/nemotron-diar-trt",
     "numpy",

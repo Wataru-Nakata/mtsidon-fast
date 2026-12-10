@@ -101,7 +101,8 @@ several elementwise passes over hundreds of megabytes: in a TensorRT engine of t
 them and 9 ms in the convolutions (4 speakers, 15 s). Here every Snake is one Triton kernel that reads each element
 once and writes it once, in place where it can, computing in float32 on float16 storage: 3.9 ms for all Snakes,
 against 19 ms as PyTorch operations. The convolutions run in cuDNN in half precision on channels-last tensors.
-Two of cuDNN's choices are replaced, each after being timed against the alternative when the model is loaded.
+Two of cuDNN's choices are replaced, each where the alternative is at least 1.5 times faster when both are timed
+as the model is loaded.
 Dilated convolutions, some of which cuDNN runs hundreds of times slower than undilated ones in half precision
 (132 ms against 0.19 ms for one of them), are computed as undilated convolutions on a view of the same memory
 (`mtsidon_fast.fused.Phased`). The last convolution gets eight output channels instead of one (0.16 ms against
@@ -131,9 +132,9 @@ The four techniques, where each is used and where it is not:
 | technique | used for | measured effect | not used for |
 |---|---|---|---|
 | Triton kernels | the conditioner's attention and convolution; the decoder's Snake | conditioner 1101 → 138 ms (120 s, 4 speakers); Snakes 19 → 3.9 ms (15 s, 4 speakers) | the decoder's convolutions: cuDNN's are faster |
-| CUDA graph replay | the conditioner pass | 12.8 → 2.6 ms at 3 s; nothing from about 30 s on, where the pass is bound by its arithmetic | the decoder: its shapes follow the input length exactly, and it is bound by its arithmetic from 3 s on |
+| CUDA graph replay | the conditioner pass | 12.8 → 2.6 ms at 3 s; nothing from about 30 s on, where the pass is bound by its arithmetic | the decoder: its shapes follow the input length exactly, so they are not bucketed. A graph could remove at most the fixed cost of a decode, about 1.6 ms per call, which matters below about 10 s |
 | TensorRT | the diarizer's encoder; the decoder, as an option | diarizer 8.9 → 5.0 ms at 3 s (2.2 ms in float16) | the decoder by default: 255 ms against 181 ms (120 s, 4 speakers), because the engine runs a Snake as several passes, with format conversions around the convolutions when the Snake is given to it as one layer. The conditioner: not tried, an engine would run the attention as transformers writes it |
-| one kernel for a whole pass ("megakernel") | nothing: not built | its ceiling was measured instead. A replayed conditioner pass with almost nothing to compute (0.5 s, one row) takes 2.2 ms, against 10.2 ms launched kernel by kernel. That 2.2 ms is all a single kernel could remove, and only on the shortest inputs: from 30 s on the pass costs 0.2 to 0.3 ms per second of audio and row. The Snake kernel is the fused kernel of the decoder | |
+| one kernel for a whole pass ("megakernel") | nothing: not built | its ceiling was measured instead. A replayed conditioner pass with almost nothing to compute (0.5 s, one row) takes 2.2 ms, against 10.2 ms launched kernel by kernel. That 2.2 ms is all a single kernel could remove, and only on the shortest inputs: from 30 s on the pass costs 0.2 to 0.3 ms per second of audio and row. For the decoder the same ceiling is its fixed cost, about 1.6 ms per call. The Snake kernel is the decoder's fused kernel | |
 
 ## Accuracy
 
@@ -192,6 +193,8 @@ Choices made on these measurements:
 - The target-speaker mode of MT-Sidon's public inference, which picks a speaker from an enrollment utterance, is
   not here.
 - One input per call: inputs are not batched together.
+- The decoder's fixed cost per call (about 1.6 ms) and its cost for each new input length are what is left on
+  short inputs. Removing them needs fixed decoder shapes, and padding a latent changes the end of the waveform.
 - The automatic mode restores at most four speakers per pass, as the public implementation does. `speakers=N` or a
   given diarization restores more (the model was trained on up to four).
 - Everything was measured on one GPU model. The decoder's convolution choices are timed again at each load, so they
@@ -207,7 +210,8 @@ uv run pytest                      # tests/test_gpu.py needs a GPU, and MTSIDON_
 - `tools/reference_dump.py` runs the public implementation (in its own environment) on the inputs of
   `tools/cases.py` and stores every stage. `tools/parity.py` compares this package with the dumps, stage by stage,
   and times it.
-- `tools/quality.py`: the word error rates and similarities above.
+- `tools/quality.py`: the word error rates and similarities above. `tools/smoke.py`: the command line, long
+  inputs with a given diarization and the download from the Hub, end to end.
 - `tools/bench_conditioner.py`, `tools/bench_decoder.py`, `tools/probe_decoder.py`: the conditioner by shape, the
   decoder's backends, and the decoder operation by operation.
 - `scripts/`: the same as PBS jobs.

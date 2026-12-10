@@ -124,6 +124,9 @@ class _Last(nn.Module):
         return self.conv(x)[:, :self.outputs]
 
 
+MARGIN = 1.5
+
+
 def _seconds(module: nn.Module, x: Tensor, runs: int = 3) -> float:
     import time
 
@@ -142,8 +145,9 @@ class FusedDecoder(nn.Module):
     """decoder(z [B, D, T]) -> [B, 1, samples_of(T)] in `dtype`: mtsidon_fast.modules.Decoder's function.
 
     In half precision each dilated convolution is run as cuDNN's own or as `Phased`, and the last convolution
-    with one output channel or eight, whichever is faster on this GPU: both forms are timed once here, on an input
-    of `calibrate` frames (`choices` records the outcome). calibrate=0 keeps cuDNN's own convolutions."""
+    with one output channel or eight: both forms are timed once here, on an input of `calibrate` frames, and the
+    alternative is taken where it is at least MARGIN times faster, so that near-ties do not change the computation
+    from one load to the next (`choices` records the outcome). calibrate=0 keeps cuDNN's own convolutions."""
 
     def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16, calibrate: int = 782):
         super().__init__()
@@ -161,9 +165,10 @@ class FusedDecoder(nn.Module):
                             dtype=dtype).contiguous(memory_format=torch.channels_last)
             with torch.no_grad():
                 times = _seconds(plain, x), _seconds(other, x)
-            self.choices[name] = f"{type(other).__name__ if times[1] < times[0] else 'cudnn'} " \
+            take = times[1] * MARGIN < times[0]
+            self.choices[name] = f"{type(other).__name__ if take else 'cudnn'} " \
                                  f"({times[0] * 1e3:.2f} ms cudnn, {times[1] * 1e3:.2f} ms {type(other).__name__})"
-            return other if times[1] < times[0] else plain
+            return other if take else plain
 
         self.first = _conv2d(layers[0], dtype)
         self.ups, self.convs, self.mixes = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
