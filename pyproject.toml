@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mtsidon-fast"
+version = "0.1.0"
+description = "Fast standalone inference for MT-Sidon (speech restoration and speaker-activity-guided extraction)"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = [
+    # torch 2.10 or newer for the ONNX export of the engines
+    "torch>=2.10",
+    # the decoder and diarizer engines; imported lazily, so backend="torch" also works where TensorRT is missing
+    "tensorrt>=10.16",
+    "transformers>=4.46",
+    "w2vbert-fast @ git+https://github.com/Wataru-Nakata/w2v-bert-fast",
+    "nemotron-diar-trt @ git+https://github.com/Wataru-Nakata/nemotron-diar-trt",
+    "numpy",
+    "safetensors",
+    "huggingface-hub",
+    "soundfile",
+    "onnx",
+    "onnxscript",
+]
+
+[project.scripts]
+mtsidon-fast = "mtsidon_fast.cli:main"
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mtsidon_fast"]
+
+[tool.uv]
+# the versions the measurements in the README were made with
+constraint-dependencies = ["torch==2.14.1", "tensorrt==11.4.0.106", "triton==3.8.0"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

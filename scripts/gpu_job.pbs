@@ -1,0 +1,72 @@
+#!/bin/bash
+# Run commands on one GPU with the prebuilt env (submit through scripts/qsub_pool.sh).
+#   scripts/qsub_pool.sh "CMD=tools/bench.py~--out~@,REF_CMD=tools/reference_dump.py~--out~@/ref" [walltime]
+# CMD is a python script (relative to the repo) and its arguments; '@' stands for this job's output directory and
+# '~' for a space (qsub -v splits its list at commas and is unreliable with spaces). A CMD ending in .sh runs with
+# bash, with $PY (the env's python), $REF_PY, $OUT, $SNAP and $REPO set.
+# REF_CMD (optional) runs first with the reference implementation's interpreter: REF_PY from .cache/job.env, an
+# environment in which the public `sidon` package (MT-Sidon's training and inference code) can be imported.
+# BUILD_ENV=1 builds the env tar on the node's local disk first (scripts/build_env_tar.sh).
+# Local settings (ENV_TAR, REF_PY, MTSIDON_FAST_MODEL, MTSIDON_FAST_DIARIZER, data lists, ...) are read from
+# .cache/job.env if it exists.
+#PBS -l walltime=01:00:00
+#PBS -j oe
+set -euo pipefail
+CMD="${CMD:-}" REF_CMD="${REF_CMD:-}"
+CMD="${CMD//\~/ }" REF_CMD="${REF_CMD//\~/ }"
+: "${PBS_JOBID:?run via qsub}"
+: "${PBS_LOCALDIR:?run via qsub}"
+cd "$PBS_O_WORKDIR"
+REPO=$PWD
+if [ -f "$REPO/.cache/job.env" ]; then set -a; . "$REPO/.cache/job.env"; set +a; fi
+OUT="$REPO/outputs/job-${PBS_JOBID%%.*}"
+mkdir -p "$OUT"
+export TMPDIR="$PBS_LOCALDIR/tmp" && mkdir -p "$TMPDIR"
+export TRITON_CACHE_DIR="$PBS_LOCALDIR/triton" TORCHINDUCTOR_CACHE_DIR="$PBS_LOCALDIR/inductor"
+export MTSIDON_FAST_CACHE="${MTSIDON_FAST_CACHE:-$REPO/.cache/engines}"
+export NEMOTRON_DIAR_TRT_CACHE="${NEMOTRON_DIAR_TRT_CACHE:-$REPO/.cache/engines/diarizer}"
+export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}" HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=8
+
+# Snapshot the code so edits made while the job is queued or running cannot leak into it.
+SNAP="$PBS_LOCALDIR/snap"
+mkdir -p "$SNAP" && cp -r src scripts tests tools "$SNAP/"
+git rev-parse --short HEAD > "$OUT/commit.txt" 2>/dev/null || true
+git status --short > "$OUT/status.txt" 2>/dev/null || true
+
+if [ -n "${BUILD_ENV:-}" ]; then
+  echo "=== building the env tar"
+  BUILD_ROOT="$PBS_LOCALDIR/env-build" bash scripts/build_env_tar.sh 2>&1 | tee "$OUT/build_env.log"
+fi
+
+nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv -l 5 > "$OUT/nvidia-smi.csv" &
+SMI=$!
+trap 'kill $SMI 2>/dev/null || true' EXIT
+
+if [ -n "${REF_CMD:-}" ]; then
+  : "${REF_PY:?set REF_PY in .cache/job.env: the interpreter of an environment with the public sidon package}"
+  echo "=== reference: $REF_CMD"
+  # shellcheck disable=SC2086
+  (cd "$SNAP" && timeout "${REF_TIMEOUT:-3000}" env -u CONDA_PREFIX PYTHONPATH="${REF_PYTHONPATH:-}" $REF_PY \
+    ${REF_CMD//@/$OUT}) 2>&1 | tee "$OUT/ref.log"
+fi
+
+if [ -n "${CMD:-}" ]; then
+  ENV_TAR="${ENV_TAR:-$REPO/.cache/envs/mtsidon-env.tar.zst}"
+  ZSTD="$(command -v zstd || echo "$HOME/miniconda3/bin/zstd")"
+  t0=$SECONDS
+  "$ZSTD" -dc -T0 "$ENV_TAR" | tar -xf - -C "$PBS_LOCALDIR"
+  echo "unpacked $(basename "$ENV_TAR") in $((SECONDS - t0))s"
+  PYARR=(env -u CONDA_PREFIX PYTHONPATH="$SNAP/src:$SNAP" "$PBS_LOCALDIR/$(basename "$ENV_TAR" .tar.zst)/bin/python3")
+  nvidia-smi
+  echo "=== $CMD"
+  if [[ "$CMD" == *.sh* ]]; then
+    export PY="${PYARR[*]}" REF_PY="${REF_PY:-}" OUT SNAP REPO
+    # shellcheck disable=SC2086
+    (cd "$SNAP" && timeout "${CMD_TIMEOUT:-3300}" bash ${CMD//@/$OUT}) 2>&1 | tee "$OUT/run.log"
+  else
+    # shellcheck disable=SC2086
+    (cd "$SNAP" && timeout "${CMD_TIMEOUT:-3300}" "${PYARR[@]}" ${CMD//@/$OUT}) 2>&1 | tee "$OUT/run.log"
+  fi
+fi
+echo "=== job finished"
