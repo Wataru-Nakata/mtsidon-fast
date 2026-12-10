@@ -85,7 +85,7 @@ class MTSidon:
     def from_pretrained(cls, path_or_repo: str | os.PathLike = DEFAULT_REPO, *,
                         diarizer: str | os.PathLike = DIARIZER_REPO, device: str = "cuda",
                         dtype: str = "float16", decoder_backend: str = "fused", decoder_dtype: str | None = None,
-                        diarizer_backend: str = "trt", diarizer_dtype: str = "float32", graphs: bool = True,
+                        diarizer_backend: str = "trt", diarizer_dtype: str = "float16", graphs: bool = True,
                         compile: bool = True, fast_kernels: bool = True, revision: str | None = None,
                         rebuild: bool = False, output_device: str = "cpu") -> MTSidon:
         """path_or_repo: an MT-Sidon release directory or Hugging Face repo id. diarizer: the Nemotron-3-Diarization
@@ -94,7 +94,7 @@ class MTSidon:
         dtype: the precision of the conditioner pass ("float16" by default, "bfloat16", or "float32").
         decoder_backend "fused" (half-precision convolutions with a fused Triton kernel per Snake activation; the
         default), "trt" (a TensorRT engine, float16 by default, built on first use) or "torch" (float32 by
-        default). diarizer_backend "trt" or "torch", diarizer_dtype "float32" (default) or "float16".
+        default). diarizer_backend "trt" or "torch", diarizer_dtype "float16" (default) or "float32".
         graphs: replay the conditioner pass from CUDA graphs. compile: torch.compile each w2v-BERT layer.
         fast_kernels: the w2v-bert-fast attention and convolution kernels. With dtype="float32",
         decoder_backend="torch", diarizer_backend="torch", graphs=False, compile=False, fast_kernels=False the
@@ -150,6 +150,13 @@ class MTSidon:
         if wave.numel() <= MAX_SECONDS * SR:
             return self.diarizer.offline(wave).to(self.output_device)
         return self.diarizer.streaming(wave[:wave.numel() // HOP * HOP]).to(self.output_device)
+
+    def _out(self, tensor: Tensor) -> Tensor:
+        """`tensor` on the output device. A large result goes to the CPU through page-locked memory, which is
+        several times faster than a copy to pageable memory (the result then lives in page-locked memory)."""
+        if self.output_device.type != "cpu" or not tensor.is_cuda or tensor.numel() < 2**20:
+            return tensor.to(self.output_device)
+        return torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True).copy_(tensor)
 
     def _finite(self, latents: Tensor) -> Tensor:
         if not bool(torch.isfinite(latents).all()):
@@ -280,7 +287,7 @@ class MTSidon:
                     nobody = True
                     target, background, channels = act.most_active(probabilities, frames)
             tracks = self._restore_once(wave, target, background)
-            return Result(tracks.to(self.output_device), SR, channels.tolist(),
+            return Result(self._out(tracks), SR, channels.tolist(),
                           probabilities.to(self.output_device), target.to(self.output_device), nobody)
         if speakers:
             raise ValueError(f"a known speaker count is for inputs of at most {MAX_SECONDS:g} s")
@@ -301,7 +308,7 @@ class MTSidon:
         channels = sorted(tracks, key=onset)
         stacked = torch.stack([tracks[c] for c in channels]) if channels else \
             torch.zeros(0, wave.numel(), device=self.device)
-        return Result(stacked.to(self.output_device), SR, channels, probabilities.to(self.output_device))
+        return Result(self._out(stacked), SR, channels, probabilities.to(self.output_device))
 
     @torch.no_grad()
     def restore(self, audio, sample_rate: int | None = None, activities=None, *, frame_seconds: float = HOP / SR,
@@ -337,7 +344,7 @@ class MTSidon:
         background = act.backgrounds(target, rest)
         if not long:
             tracks = self._restore_once(wave, target, background)
-            return Result(tracks.to(self.output_device), SR, labels, None, target.to(self.output_device))
+            return Result(self._out(tracks), SR, labels, None, target.to(self.output_device))
         starts = plan_windows(frames)
         rows = []
         for w, start in enumerate(starts):
@@ -355,4 +362,4 @@ class MTSidon:
                     silent = self.decoder(self.silence_latent()[None, None].expand(1, frames, -1))[0]
                 out.append(silent)
         stacked = torch.stack(out) if out else torch.zeros(0, wave.numel(), device=self.device)
-        return Result(stacked.to(self.output_device), SR, labels, None, target.to(self.output_device))
+        return Result(self._out(stacked), SR, labels, None, target.to(self.output_device))
