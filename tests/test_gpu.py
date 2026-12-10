@@ -8,6 +8,15 @@ import torch
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
+@pytest.fixture(autouse=True)
+def exact_float32():
+    """cuDNN and cuBLAS round float32 products to TF32 by default: two orders of operations then differ by 1e-3."""
+    flags = torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = False
+    yield
+    torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32 = flags
+
+
 def _decoder():
     from mtsidon_fast.modules import Decoder, Snake
 
@@ -46,7 +55,7 @@ def test_fused_decoder(frames):
     out = FusedDecoder(decoder, torch.float32)(z)
     assert out.dtype == torch.float32
     assert out.shape == reference.shape
-    assert (out - reference).abs().max() < 2e-3  # float32 through a different order of operations
+    assert (out - reference).abs().max() < 1e-4
     half = FusedDecoder(decoder, torch.float16)(z).float()
     assert (half - reference).abs().max() < 5e-2
 

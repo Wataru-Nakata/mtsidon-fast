@@ -4,7 +4,7 @@
 set -euo pipefail
 modes=("$@"); [[ ${#modes[@]} -gt 0 ]] || modes=(exact fast)
 status=0
-$PY -m pytest -q tests 2>&1 | tail -n 15 || status=1
+$PY -m pytest -q --tb=short tests 2>&1 | tail -n 60 || status=1
 for mode in "${modes[@]}"; do
     echo "$(date -Is) parity: $mode"
     $PY tools/parity.py --refs "$MTSIDON_FAST_REFS" --out "$OUT" --mode "$mode" || { status=$?; echo "$(date -Is) parity $mode failed with $status"; }

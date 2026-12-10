@@ -35,19 +35,33 @@ def _snake(X, Y, A, R, ROWS, C: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl
     tl.store(Y + index, (x + r[None, :] * s * s).to(Y.dtype.element_ty), mask=mask)
 
 
+_TUNED: set = set()
+
+
+def _launch(x: Tensor, y: Tensor, alpha: Tensor, recip: Tensor) -> None:
+    channels = x.size(1)
+    rows = x.numel() // channels
+    grid = lambda meta: (triton.cdiv(rows, meta["BLOCK_R"]), triton.cdiv(channels, meta["BLOCK_C"]))  # noqa: E731
+    _snake[grid](x, y, alpha, recip, rows, C=channels)
+
+
 def snake(x: Tensor, alpha: Tensor, recip: Tensor, out: Tensor | None = None) -> Tensor:
     """x + recip sin(alpha x)^2 on a channels-last [B, C, 1, T] tensor; alpha, recip: float32 [C]. Written into
     `out` (same shape and layout) when given, else in place. Returns the result."""
     if not x.is_contiguous(memory_format=torch.channels_last):
         x = x.contiguous(memory_format=torch.channels_last)
-    y = x if out is None else out
-    channels = x.size(1)
-    rows = x.numel() // channels
     if x.numel() >= 2**31:
         raise ValueError("too many elements for one call; decode fewer rows at a time")
-    grid = lambda meta: (triton.cdiv(rows, meta["BLOCK_R"]), triton.cdiv(channels, meta["BLOCK_C"]))  # noqa: E731
-    _snake[grid](x, y, alpha, recip, rows, C=channels)
-    return y
+    key = (x.size(1), x.dtype, x.device)
+    if key not in _TUNED:
+        # The kernel picks its block sizes the first time it sees a channel count and precision, by running every
+        # candidate on that call's arguments: that call must not be in place, so make it here, on other data.
+        _TUNED.add(key)
+        scratch = torch.randn(1, key[0], 1, max(1, 2**23 // key[0]), device=x.device,
+                              dtype=x.dtype).contiguous(memory_format=torch.channels_last)
+        _launch(scratch, torch.empty_like(scratch), alpha, recip)
+    _launch(x, x if out is None else out, alpha, recip)
+    return x if out is None else out
 
 
 def _conv2d(conv: nn.Module, dtype: torch.dtype) -> nn.Module:
@@ -188,17 +202,13 @@ class FusedDecoder(nn.Module):
         return snake(x, self._tables[table], self._tables[table + 1], out)
 
     def _tune(self) -> None:
-        """The kernel picks its block sizes the first time it sees a channel count, by timing every candidate
-        on that call: make that call here, out of place, on data of a realistic size."""
-        seen = set()
+        """Let the kernel choose its block sizes now (see `snake`) rather than in the first decode."""
         for i in range(0, len(self._tables), 2):
             alpha = self._tables[i]
-            if alpha.numel() in seen or not alpha.is_cuda:
-                continue
-            seen.add(alpha.numel())
-            x = torch.randn(1, alpha.numel(), 1, max(1, 2**23 // alpha.numel()), device=alpha.device,
-                            dtype=self.dtype).contiguous(memory_format=torch.channels_last)
-            snake(x, alpha, self._tables[i + 1], torch.empty_like(x))
+            if alpha.is_cuda:
+                x = torch.zeros(1, alpha.numel(), 1, 1, device=alpha.device,
+                                dtype=self.dtype).contiguous(memory_format=torch.channels_last)
+                snake(x, alpha, self._tables[i + 1])
 
     @torch.no_grad()
     def forward(self, z: Tensor) -> Tensor:
