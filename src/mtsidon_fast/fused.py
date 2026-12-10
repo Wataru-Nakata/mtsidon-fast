@@ -1,10 +1,18 @@
-"""The waveform decoder with PyTorch convolutions and one fused Triton kernel per Snake activation.
+"""The waveform decoder with library convolutions and fused Triton kernels for everything between them.
 
 A Snake, x + sin(alpha x)^2 / alpha, is five elementwise operations: at the decoder's high sample rates each of
-them is a pass over hundreds of megabytes, and together they cost more than twice the convolutions. The kernel
-here reads each element once and writes it once, computes in float32 whatever the storage precision, and works
-in place where the input is not needed again. The convolutions run in cuDNN on channels-last tensors
-[B, C, 1, T], whose memory is [B T, C]: the layout the kernel indexes.
+them is a pass over hundreds of megabytes, and together they cost more than twice the convolutions. The kernels
+here read each element once and write it once, compute in float32 whatever the storage precision, and work in
+place where the input is not needed again: one for a Snake, one for the sum that ends a residual unit together
+with the Snake that follows it. They index the memory flat (a channels-last [B, C, 1, T] tensor is [B T, C], so
+an element's channel is its offset modulo C), which moves 3.5 TB/s on an H200 where a copy moves 4.0 and a kernel
+over [rows, 32 channels] tiles moved 2.0.
+
+The convolutions run in cuDNN, or as one-layer TensorRT engines (mtsidon_fast.trtconv).
+
+What was tried and is not here, for 4 x 367,680 samples of 96 channels: the dilated convolution as a Triton
+kernel (1.27 ms; cuDNN 0.84, TensorRT 0.42), and one kernel for everything after it (Snake, 1-tap convolution on
+tensor cores, sum, Snake: 0.62 ms, and 1.16 ms at 768 channels, against 0.62 and 0.17 ms for the passes here).
 """
 
 from __future__ import annotations
@@ -15,54 +23,81 @@ import triton.language as tl
 from torch import Tensor, nn
 
 from .modules import Decoder
-from . import units
-from .units import Unit, _sin2
 
-_CONFIGS = [triton.Config({"BLOCK_R": r, "BLOCK_C": c}, num_warps=w)
-            for r, c, w in ((16, 32, 2), (32, 32, 4), (64, 32, 4), (128, 32, 8), (32, 64, 4), (64, 64, 8))]
+FAST_SIN = True  # in half precision, the Snakes' sin^2 by a polynomial (`_sin2`) rather than the library's sine
+BLOCK, WARPS = 2048, 4  # elements per program and warps of the two kernels (tools/probe_pointwise.py)
 
 
-@triton.autotune(configs=_CONFIGS, key=["C"])
 @triton.jit
-def _snake(X, Y, A, R, ROWS, C: tl.constexpr, FAST: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
-    offs_r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
-    offs_c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
-    c_ok = offs_c < C
-    mask = (offs_r < ROWS)[:, None] & c_ok[None, :]
-    index = offs_r[:, None] * C + offs_c[None, :]
-    x = tl.load(X + index, mask=mask, other=0.0).to(tl.float32)
-    a = tl.load(A + offs_c, mask=c_ok, other=1.0)
-    r = tl.load(R + offs_c, mask=c_ok, other=0.0)
-    tl.store(Y + index, (x + r[None, :] * _sin2(x * a[None, :], FAST)).to(Y.dtype.element_ty), mask=mask)
+def _sin2(y, FAST: tl.constexpr):
+    """sin(y)^2 for float32 y. FAST: y is reduced to r within pi / 4 of a multiple k of pi / 2 (pi / 2 in three
+    parts, the first with few bits, so that k times it is exact), sin(r)^2 is a polynomial in r^2 with an error
+    below 1e-8, and an odd k gives 1 minus it; as exact as the library's sine for the |y| below about 1e5 that
+    activations take (1.2e-7 against 1.3e-7 in float32)."""
+    if FAST:
+        k = tl.floor(y * 0.6366197723675814 + 0.5)
+        r = ((y - k * 1.5703125) - k * 4.837512969970703e-4) - k * 7.549789948768648e-8
+        t = r * r
+        p = t * (1.0 + t * (-0.3333333333333333 + t * (0.044444444444444446 + t * (
+            -0.0031746031746031746 + t * (1.4109347442680775e-4 + t * -4.2755579796e-6)))))
+        out = tl.where((k.to(tl.int32) & 1) != 0, 1.0 - p, p)
+    else:
+        s = tl.sin(y)
+        out = s * s
+    return out
 
 
-_TUNED: set = set()
+@triton.jit
+def _snake(X, Y, A, R, N, C: tl.constexpr, FAST: tl.constexpr, BLOCK: tl.constexpr):
+    """Y = snake(X) for N elements of [rows, C] memory; A, R [C] float32: alpha and 1 / alpha."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = offs < N
+    channel = offs % C
+    x = tl.load(X + offs, mask=live, other=0.0).to(tl.float32)
+    y = x + tl.load(R + channel) * _sin2(x * tl.load(A + channel), FAST)
+    tl.store(Y + offs, y.to(Y.dtype.element_ty), mask=live)
 
 
-def _launch(x: Tensor, y: Tensor, alpha: Tensor, recip: Tensor) -> None:
-    channels = x.size(1)
-    rows = x.numel() // channels
-    grid = lambda meta: (triton.cdiv(rows, meta["BLOCK_R"]), triton.cdiv(channels, meta["BLOCK_C"]))  # noqa: E731
-    _snake[grid](x, y, alpha, recip, rows, C=channels, FAST=units.FAST_SIN)
+@triton.jit
+def _add_snake(H, X, XO, UO, A, R, N, C: tl.constexpr, KEEP: tl.constexpr, FAST: tl.constexpr, BLOCK: tl.constexpr):
+    """s = X + H, written to XO if KEEP, and UO = snake(s) (of the float32 sum)."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = offs < N
+    channel = offs % C
+    x = tl.load(X + offs, mask=live, other=0.0).to(tl.float32) + tl.load(H + offs, mask=live, other=0.0).to(tl.float32)
+    if KEEP:
+        tl.store(XO + offs, x.to(XO.dtype.element_ty), mask=live)
+    y = x + tl.load(R + channel) * _sin2(x * tl.load(A + channel), FAST)
+    tl.store(UO + offs, y.to(UO.dtype.element_ty), mask=live)
+
+
+def _fast(x: Tensor) -> bool:
+    return FAST_SIN and x.dtype != torch.float32  # float32 is the exact configuration: the library's sine
+
+
+def _layout(x: Tensor) -> Tensor:
+    if x.numel() >= 2**31:
+        raise ValueError("too many elements for one call; decode fewer rows at a time")
+    return x if x.is_contiguous(memory_format=torch.channels_last) else x.contiguous(memory_format=torch.channels_last)
 
 
 def snake(x: Tensor, alpha: Tensor, recip: Tensor, out: Tensor | None = None) -> Tensor:
     """x + recip sin(alpha x)^2 on a channels-last [B, C, 1, T] tensor; alpha, recip: float32 [C]. Written into
     `out` (same shape and layout) when given, else in place. Returns the result."""
-    if not x.is_contiguous(memory_format=torch.channels_last):
-        x = x.contiguous(memory_format=torch.channels_last)
-    if x.numel() >= 2**31:
-        raise ValueError("too many elements for one call; decode fewer rows at a time")
-    key = (x.size(1), x.dtype, x.device)
-    if key not in _TUNED:
-        # The kernel picks its block sizes the first time it sees a channel count and precision, by running every
-        # candidate on that call's arguments: that call must not be in place, so make it here, on other data.
-        _TUNED.add(key)
-        scratch = torch.randn(1, key[0], 1, max(1, 2**23 // key[0]), device=x.device,
-                              dtype=x.dtype).contiguous(memory_format=torch.channels_last)
-        _launch(scratch, torch.empty_like(scratch), alpha, recip)
-    _launch(x, x if out is None else out, alpha, recip)
-    return x if out is None else out
+    x = _layout(x)
+    out = x if out is None else out
+    n = x.numel()
+    _snake[(triton.cdiv(n, BLOCK),)](x, out, alpha, recip, n, C=x.size(1), FAST=_fast(x), BLOCK=BLOCK, num_warps=WARPS)
+    return out
+
+
+def add_snake(h: Tensor, x: Tensor, u: Tensor, alpha: Tensor, recip: Tensor, keep: bool = True) -> None:
+    """x += h (not written with keep=False) and u = snake(x + h), on channels-last [B, C, 1, T] tensors of one
+    shape; u may be any of them."""
+    h = _layout(h)
+    n = x.numel()
+    _add_snake[(triton.cdiv(n, BLOCK),)](h, x, x, u, alpha, recip, n, C=x.size(1), KEEP=keep, FAST=_fast(x),
+                                         BLOCK=BLOCK, num_warps=WARPS)
 
 
 def _conv2d(conv: nn.Module, dtype: torch.dtype) -> nn.Module:
@@ -160,28 +195,19 @@ class FusedDecoder(nn.Module):
     alternative is taken where it is at least MARGIN times faster, so that near-ties do not change the computation
     from one load to the next (`choices` records the outcome). calibrate=0 keeps cuDNN's own convolutions.
 
-    units: how the residual units of each block are computed, one name for all blocks or one per block. "cudnn":
-    convolutions, and a Snake kernel per activation. "kernel" (half precision on a GPU only): everything after a
-    unit's dilated convolution in one kernel (mtsidon_fast.units).
-
-    engines: (rows, frames), the most rows and latent frames of a decode, to run the upsampling and the dilated
-    convolutions of the blocks `engine_blocks` (all by default) as TensorRT engines (mtsidon_fast.trtconv; half
-    precision on a GPU only). They are built here, or read from the directory `cache` when it has them."""
+    engines: (rows, frames), the most rows and latent frames of a decode, to run the convolutions of the blocks
+    `engine_blocks` (all by default) as TensorRT engines (mtsidon_fast.trtconv; half precision on a GPU only).
+    They are built here, or read from the directory `cache` when it has them. TensorRT's half-precision
+    convolutions are faster than cuDNN's but accumulate in half precision: the wider the layer, the more it costs
+    in accuracy (`engine_blocks` of mtsidon_fast.decoder.WaveDecoder has the numbers)."""
 
     def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16, calibrate: int = 782,
-                 units: str | tuple = "cudnn", engines: tuple[int, int] | None = None,
-                 engine_blocks: tuple[int, ...] | None = None, cache=None):
+                 engines: tuple[int, int] | None = None, engine_blocks: tuple[int, ...] | None = None, cache=None):
         super().__init__()
         self.dtype = dtype
         layers = list(decoder.model)
         blocks = layers[1:-3]
         device = layers[0].weight.device
-        modes = [units] * len(blocks) if isinstance(units, str) else list(units)
-        if len(modes) != len(blocks) or any(mode not in ("cudnn", "kernel") for mode in modes):
-            raise ValueError(f"units: {units!r}")
-        if dtype != torch.float16 or device.type != "cuda":
-            modes = ["cudnn"] * len(blocks)
-        self.modes = modes
         choose = dtype != torch.float32 and calibrate > 0 and device.type == "cuda"
         self.choices: dict[str, str] = {}
 
@@ -200,7 +226,6 @@ class FusedDecoder(nn.Module):
 
         self.first = _conv2d(layers[0], dtype)
         self.ups, self.convs, self.mixes = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
-        self.kernels = nn.ModuleList()  # per block: its units as mtsidon_fast.units.Unit (none for "cudnn")
         self._tables: list[Tensor] = []
         self.plan = []  # per block: (table of its Snake, [(table, table) per residual unit])
         length = calibrate
@@ -209,14 +234,8 @@ class FusedDecoder(nn.Module):
             self.ups.append(_conv2d(up, dtype))
             length *= up.stride[0]
             tables = []
-            fused = nn.ModuleList()
-            after = blocks[index + 1].block[0] if index + 1 < len(blocks) else layers[-3]  # the Snake after the block
-            for i, unit in enumerate(residual):
+            for unit in residual:
                 a, conv, b, mix = unit.block
-                if modes[index] != "cudnn":
-                    following = residual[i + 1].block[0] if i + 1 < len(residual) else after
-                    fused.append(Unit(_conv2d(mix, dtype), b.alpha.data, following.alpha.data,
-                                      keep=i + 1 < len(residual), dtype=dtype))
                 conv = _conv2d(conv, dtype)
                 if conv.dilation[1] > 1:
                     conv = faster(f"convolution {len(self.convs)} ({conv.in_channels} channels, dilation "
@@ -224,11 +243,9 @@ class FusedDecoder(nn.Module):
                 self.convs.append(conv)
                 self.mixes.append(_conv2d(mix, dtype))
                 tables.append((self._table(a), self._table(b)))
-            self.kernels.append(fused)
             self.plan.append((self._table(first), tables))
         self.final = self._table(layers[-3])
         self.last = faster("last convolution", _conv2d(layers[-2], dtype), _Last, length)
-        self._tune()
         self._stream = None
         if engines is not None and dtype == torch.float16 and device.type == "cuda":
             from .trtconv import TrtConv
@@ -252,6 +269,8 @@ class FusedDecoder(nn.Module):
                         source = conv if isinstance(conv, nn.Conv2d) else _dilated(conv)
                         self.convs[unit] = TrtConv(source, rows, (1, frames[1], frames[2]), fallback=conv,
                                                    cache=cache, name=f"conv{unit}")
+                        self.mixes[unit] = TrtConv(self.mixes[unit], rows, (1, frames[1], frames[2]), cache=cache,
+                                                   name=f"mix{unit}")
                     unit += 1
 
     def _table(self, module: nn.Module) -> int:
@@ -266,31 +285,18 @@ class FusedDecoder(nn.Module):
     def _snake(self, x: Tensor, table: int, out: Tensor | None = None) -> Tensor:
         return snake(x, self._tables[table], self._tables[table + 1], out)
 
-    def _tune(self) -> None:
-        """Let the kernel choose its block sizes now (see `snake`) rather than in the first decode."""
-        for i in range(0, len(self._tables), 2):
-            alpha = self._tables[i]
-            if alpha.is_cuda:
-                x = torch.zeros(1, alpha.numel(), 1, 1, device=alpha.device,
-                                dtype=self.dtype).contiguous(memory_format=torch.channels_last)
-                snake(x, alpha, self._tables[i + 1])
-
     def _block(self, index: int, x: Tensor) -> Tensor:
         """The residual units of block `index` on its upsampled input x [B, C, 1, T], and the Snake that follows
-        the block (the next block's, or the one before the last convolution). x may be overwritten."""
+        the block (the next block's, or the one before the last convolution). x is overwritten."""
         tables = self.plan[index][1]
         following = self.plan[index + 1][0] if index + 1 < len(self.plan) else self.final
         unit = sum(len(units) for _, units in self.plan[:index])
-        if self.modes[index] == "cudnn":
-            for first, second in tables:
-                y = self.convs[unit](self._snake(x, first, torch.empty_like(x)))  # x is needed for the sum
-                y = self.mixes[unit](self._snake(y, second))
-                x = y.add_(x)
-                unit += 1
-            return self._snake(x, following)
-        u = self._snake(x, tables[0][0], torch.empty_like(x))
-        for kernel in self.kernels[index]:
-            kernel(self.convs[unit](u), x, u)
+        u = self._snake(x, tables[0][0], torch.empty_like(x))  # x is needed for the sum
+        for i, (_, second) in enumerate(tables):
+            y = self.mixes[unit](self._snake(self.convs[unit](u), second))
+            last = i + 1 == len(tables)
+            table = following if last else tables[i + 1][0]
+            add_snake(y, x, u, self._tables[table], self._tables[table + 1], keep=not last)
             unit += 1
         return u
 

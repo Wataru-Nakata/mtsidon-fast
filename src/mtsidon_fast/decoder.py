@@ -66,7 +66,7 @@ def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
 class WaveDecoder:
     def __init__(self, decoder: Decoder, *, backend: str = "fused", dtype: str | None = None,
                  chunk: int = 750, context: int = 16, max_rows: int = 8, budget: int = 3200,
-                 cache: Path | None = None, tag: str = "decoder", rebuild: bool = False, units="cudnn",
+                 cache: Path | None = None, tag: str = "decoder", rebuild: bool = False,
                  engines: bool = False, engine_blocks: tuple[int, ...] | None = None):
         if context < decoder.receptive:
             raise ValueError(f"context must be at least the decoder's receptive field ({decoder.receptive} frames)")
@@ -97,7 +97,7 @@ class WaveDecoder:
             from .fused import FusedDecoder
 
             self.dtype = DTYPES[dtype or "float16"]
-            self.module = FusedDecoder(self.decoder, self.dtype, units=units,
+            self.module = FusedDecoder(self.decoder, self.dtype,
                                        engines=(max_rows, chunk + 2 * context) if engines else None,
                                        engine_blocks=engine_blocks,
                                        cache=Path(cache) / tag / "convolutions" if cache is not None else None)

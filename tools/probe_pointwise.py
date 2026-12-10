@@ -1,5 +1,6 @@
 """The decoder's elementwise passes (a Snake; a sum and the Snake of it) on the tensors of a 4 x 766 decode: the
-2-D kernel of mtsidon_fast.fused, flat kernels (with and without masks), and the kernels torch.compile generates
+kernels of mtsidon_fast.fused (flat since this probe; before it, over [rows, 32 channels] tiles: 2.0 TB/s at 96
+channels), flat kernels with and without masks, kernels over whole rows, and the kernels torch.compile generates
 (whose source is printed for the narrowest layer). Bytes moved per second tell how far each is from the memory.
 
     python tools/probe_pointwise.py --out outputs/pointwise
@@ -15,7 +16,7 @@ import triton
 import triton.language as tl
 
 from mtsidon_fast import fused as F
-from mtsidon_fast.units import _sin2
+from mtsidon_fast.fused import _sin2
 
 
 @triton.jit
