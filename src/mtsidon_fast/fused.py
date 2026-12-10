@@ -15,7 +15,8 @@ import triton.language as tl
 from torch import Tensor, nn
 
 from .modules import Decoder
-from .units import MODES, Unit
+from . import units
+from .units import MODES, Unit, _sin2
 
 _CONFIGS = [triton.Config({"BLOCK_R": r, "BLOCK_C": c}, num_warps=w)
             for r, c, w in ((16, 32, 2), (32, 32, 4), (64, 32, 4), (128, 32, 8), (32, 64, 4), (64, 64, 8))]
@@ -23,7 +24,7 @@ _CONFIGS = [triton.Config({"BLOCK_R": r, "BLOCK_C": c}, num_warps=w)
 
 @triton.autotune(configs=_CONFIGS, key=["C"])
 @triton.jit
-def _snake(X, Y, A, R, ROWS, C: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
+def _snake(X, Y, A, R, ROWS, C: tl.constexpr, FAST: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
     offs_r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     offs_c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_ok = offs_c < C
@@ -32,8 +33,7 @@ def _snake(X, Y, A, R, ROWS, C: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl
     x = tl.load(X + index, mask=mask, other=0.0).to(tl.float32)
     a = tl.load(A + offs_c, mask=c_ok, other=1.0)
     r = tl.load(R + offs_c, mask=c_ok, other=0.0)
-    s = tl.sin(x * a[None, :])
-    tl.store(Y + index, (x + r[None, :] * s * s).to(Y.dtype.element_ty), mask=mask)
+    tl.store(Y + index, (x + r[None, :] * _sin2(x * a[None, :], FAST)).to(Y.dtype.element_ty), mask=mask)
 
 
 _TUNED: set = set()
@@ -43,7 +43,7 @@ def _launch(x: Tensor, y: Tensor, alpha: Tensor, recip: Tensor) -> None:
     channels = x.size(1)
     rows = x.numel() // channels
     grid = lambda meta: (triton.cdiv(rows, meta["BLOCK_R"]), triton.cdiv(channels, meta["BLOCK_C"]))  # noqa: E731
-    _snake[grid](x, y, alpha, recip, rows, C=channels)
+    _snake[grid](x, y, alpha, recip, rows, C=channels, FAST=units.FAST_SIN)
 
 
 def snake(x: Tensor, alpha: Tensor, recip: Tensor, out: Tensor | None = None) -> Tensor:
@@ -229,8 +229,11 @@ class FusedDecoder(nn.Module):
         self.final = self._table(layers[-3])
         self.last = faster("last convolution", _conv2d(layers[-2], dtype), _Last, length)
         self._tune()
+        self._stream = None
         if engines is not None and dtype == torch.float16 and device.type == "cuda":
             from .trtconv import TrtConv
+
+            self._stream = torch.cuda.Stream(device)  # TensorRT synchronizes the default stream at every call
 
             most_rows, most_frames = engines
             rows = (1, min(4, most_rows), most_rows)
@@ -291,6 +294,16 @@ class FusedDecoder(nn.Module):
 
     @torch.no_grad()
     def forward(self, z: Tensor) -> Tensor:
+        if self._stream is None:
+            return self._decode(z)
+        current = torch.cuda.current_stream(z.device)
+        self._stream.wait_stream(current)
+        with torch.cuda.stream(self._stream):
+            out = self._decode(z)
+        current.wait_stream(self._stream)
+        return out
+
+    def _decode(self, z: Tensor) -> Tensor:
         x = z.to(self.dtype).unsqueeze(2).contiguous(memory_format=torch.channels_last)
         u = self._snake(self.first(x), self.plan[0][0])
         for index, up in enumerate(self.ups):

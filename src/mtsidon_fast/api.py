@@ -3,9 +3,12 @@ or `restore(audio, activities=...)` (the diarization is given)."""
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import copy
 import itertools
 import os
+import time
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -80,6 +83,21 @@ class MTSidon:
         self._diarizer_options = diarizer_options
         self._diarizer = None
         self._silence = None
+        self.stages: collections.Counter | None = None  # set to a Counter to collect seconds per stage (slower)
+
+    @contextlib.contextmanager
+    def _stage(self, name: str):
+        """Time a stage into `stages`, when collecting: with a device synchronization on both sides."""
+        if self.stages is None:
+            yield
+            return
+        torch.cuda.synchronize(self.device)
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            torch.cuda.synchronize(self.device)
+            self.stages[name] += time.perf_counter() - start
 
     @classmethod
     def from_pretrained(cls, path_or_repo: str | os.PathLike = DEFAULT_REPO, *,
@@ -87,7 +105,8 @@ class MTSidon:
                         dtype: str = "float16", decoder_backend: str = "fused", decoder_dtype: str | None = None,
                         diarizer_backend: str = "trt", diarizer_dtype: str = "float16", graphs: bool = True,
                         compile: bool = True, fast_kernels: bool = True, revision: str | None = None,
-                        rebuild: bool = False, output_device: str = "cpu") -> MTSidon:
+                        rebuild: bool = False, output_device: str = "cpu",
+                        decoder_options: dict | None = None) -> MTSidon:
         """path_or_repo: an MT-Sidon release directory or Hugging Face repo id. diarizer: the Nemotron-3-Diarization
         .nemo file, its directory or repo id; it is loaded when separate() or diarize() first needs it.
 
@@ -116,7 +135,7 @@ class MTSidon:
         module = Decoder(int(vae["latent_dim"]), int(vae["decoder_channels"]), vae.get("decoder_rates", (8, 5, 4, 3)))
         module.load_state_dict(decoder_state, strict=True)
         decoder = WaveDecoder(module.to(device), backend=decoder_backend, dtype=decoder_dtype, cache=cache_dir(),
-                              tag=f"decoder-{digest(decoder_state)}", rebuild=rebuild)
+                              tag=f"decoder-{digest(decoder_state)}", rebuild=rebuild, **(decoder_options or {}))
         options = {"path": diarizer, "backend": diarizer_backend, "dtype": diarizer_dtype, "device": device,
                    "cache": cache_dir(), "rebuild": rebuild}
         return cls(directory, cfg, conditioner, decoder, options, output_device)
@@ -171,9 +190,12 @@ class MTSidon:
         rows = target.size(0)
         if rows == 0:
             return torch.zeros(0, wave.numel(), device=self.device)
-        features = input_features(wave[None])
-        latents = self._finite(self.conditioner(features.expand(rows, -1, -1), target, background))
-        waves = self.decoder(latents)
+        with self._stage("features"):
+            features = input_features(wave[None])
+        with self._stage("conditioner"):
+            latents = self._finite(self.conditioner(features.expand(rows, -1, -1), target, background))
+        with self._stage("decoder"):
+            waves = self.decoder(latents)
         samples = wave.numel()
         if waves.size(-1) >= samples:
             return waves[:, :samples]
@@ -220,14 +242,18 @@ class MTSidon:
             needed = sorted({w for w, _, _, _ in batch})
             missing = [w for w in needed if w not in cached]
             if missing:
-                pieces = torch.stack([wave[starts[w] * HOP:(starts[w] + size) * HOP] for w in missing])
-                for w, feature in zip(missing, input_features(scale_peak(pieces))):
-                    cached[w] = feature
+                with self._stage("features"):
+                    pieces = torch.stack([wave[starts[w] * HOP:(starts[w] + size) * HOP] for w in missing])
+                    for w, feature in zip(missing, input_features(scale_peak(pieces))):
+                        cached[w] = feature
             for w in [w for w in cached if w < needed[0]]:
                 del cached[w]
-            out = self.conditioner(torch.stack([cached[w] for w, _, _, _ in batch]),
-                                   torch.stack([t for _, _, t, _ in batch]), torch.stack([b for _, _, _, b in batch]))
-            for (w, key, _, _), latent in zip(batch, self._finite(out)):
+            with self._stage("conditioner"):
+                out = self.conditioner(torch.stack([cached[w] for w, _, _, _ in batch]),
+                                       torch.stack([t for _, _, t, _ in batch]),
+                                       torch.stack([b for _, _, _, b in batch]))
+                out = self._finite(out)
+            for (w, key, _, _), latent in zip(batch, out):
                 latents[(w, key)] = latent
         bounds = []
         for k, start in enumerate(starts):
@@ -236,6 +262,8 @@ class MTSidon:
             bounds.append((lo, hi))
         keys = list(dict.fromkeys(key for _, key, _, _ in rows))
         joined = []
+        join = contextlib.ExitStack()
+        join.enter_context(self._stage("join"))
         for key in keys:
             z = torch.zeros(frames, self.decoder.latent, device=self.device)
             have = torch.zeros(frames, dtype=torch.bool, device=self.device)
@@ -255,9 +283,11 @@ class MTSidon:
             if not bool(have.all()):
                 z = torch.where(have[:, None], z, self.silence_latent()[None])
             joined.append(z)
+        join.close()
         if not joined:
             return {}
-        tracks = self.decoder(torch.stack(joined))
+        with self._stage("decoder"):
+            tracks = self.decoder(torch.stack(joined))
         return dict(zip(keys, tracks))
 
     # ---- the two entry points ----
@@ -272,43 +302,51 @@ class MTSidon:
         speech. If nobody is detected the most active channel is restored (nobody_detected). Longer inputs are
         restored in 30 s windows, each window its detected speakers, a diarizer channel naming one speaker over
         the recording; the result is cut to whole 20 ms frames and can have no track."""
-        wave = self._prepare(audio, sample_rate)
+        with self._stage("prepare"):
+            wave = self._prepare(audio, sample_rate)
         if speakers is not None and speakers < 1:
             raise ValueError("speakers must be positive")
         if wave.numel() <= MAX_SECONDS * SR:
-            probabilities = self.diarizer.offline(wave)
+            with self._stage("diarizer"):
+                probabilities = self.diarizer.offline(wave)
             frames = frames_of(wave.numel())
             nobody = False
-            if speakers:
-                target, background, channels = act.top_activity(probabilities, speakers, frames)
-            else:
-                target, background, channels = act.detected_activity(probabilities, frames, limit=self.max_speakers)
-                if channels.numel() == 0:
-                    nobody = True
-                    target, background, channels = act.most_active(probabilities, frames)
+            with self._stage("activities"):
+                if speakers:
+                    target, background, channels = act.top_activity(probabilities, speakers, frames)
+                else:
+                    target, background, channels = act.detected_activity(probabilities, frames,
+                                                                         limit=self.max_speakers)
+                    if channels.numel() == 0:
+                        nobody = True
+                        target, background, channels = act.most_active(probabilities, frames)
             tracks = self._restore_once(wave, target, background)
-            return Result(self._out(tracks), SR, channels.tolist(),
-                          probabilities.to(self.output_device), target.to(self.output_device), nobody)
+            with self._stage("output"):
+                return Result(self._out(tracks), SR, channels.tolist(),
+                              probabilities.to(self.output_device), target.to(self.output_device), nobody)
         if speakers:
             raise ValueError(f"a known speaker count is for inputs of at most {MAX_SECONDS:g} s")
         wave = wave[:wave.numel() // HOP * HOP]
-        probabilities = self.diarizer.streaming(wave)
+        with self._stage("diarizer"):
+            probabilities = self.diarizer.streaming(wave)
         starts = plan_windows(wave.numel() // HOP)
         rows = []
-        for w, start in enumerate(starts):
-            window = probabilities[2 * start:2 * (start + WINDOW_FRAMES)]
-            target, background, channels = act.detected_activity(window, WINDOW_FRAMES, limit=self.max_speakers)
-            rows += [(w, int(c), t, b) for c, t, b in zip(channels.tolist(), target, background)]
+        with self._stage("activities"):
+            for w, start in enumerate(starts):
+                window = probabilities[2 * start:2 * (start + WINDOW_FRAMES)]
+                target, background, channels = act.detected_activity(window, WINDOW_FRAMES, limit=self.max_speakers)
+                rows += [(w, int(c), t, b) for c, t, b in zip(channels.tolist(), target, background)]
         tracks = self._restore_windows(wave, starts, rows)
 
         def onset(channel: int) -> tuple[int, int]:
             above = (probabilities[:, channel] > 0.5).nonzero()
             return (int(above[0]) if above.numel() else probabilities.size(0), channel)
 
-        channels = sorted(tracks, key=onset)
-        stacked = torch.stack([tracks[c] for c in channels]) if channels else \
-            torch.zeros(0, wave.numel(), device=self.device)
-        return Result(self._out(stacked), SR, channels, probabilities.to(self.output_device))
+        with self._stage("output"):
+            channels = sorted(tracks, key=onset)
+            stacked = torch.stack([tracks[c] for c in channels]) if channels else \
+                torch.zeros(0, wave.numel(), device=self.device)
+            return Result(self._out(stacked), SR, channels, probabilities.to(self.output_device))
 
     @torch.no_grad()
     def restore(self, audio, sample_rate: int | None = None, activities=None, *, frame_seconds: float = HOP / SR,

@@ -9,6 +9,7 @@ Prints one line per case and writes <out>/parity_<mode>.json. SNR is 10 log10(|r
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
 import time
@@ -167,6 +168,13 @@ def main():
         entry["flops"] = flops
         entry["mfu"] = sum(flops.values()) / entry["end_to_end"] / peak
         entry["stage_mfu"] = {k: flops[k] / entry["stages"][k] / peak for k in flops if entry.get("stages", {}).get(k)}
+        m.stages = collections.Counter()  # the stages of one call as the API sees them (synchronized, so slower)
+        t0 = time.perf_counter()
+        kept = work()  # held during the next calls, as a caller holding its previous result would
+        entry["api_stages"] = {**m.stages, "whole": time.perf_counter() - t0}
+        m.stages = None
+        _, entry["end_to_end_holding"] = timed(work, 3)
+        del kept
         on_gpu, m.output_device = m.output_device, m.device
         _, entry["end_to_end_on_gpu"] = timed(work, 3)  # without the copy of the results to the CPU
         m.output_device = on_gpu

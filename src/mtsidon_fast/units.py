@@ -21,6 +21,26 @@ import triton.language as tl
 from torch import Tensor, nn
 
 MODES = ("hybrid", "kernel", "rows")  # the convolution: cuDNN's, `_conv_snake`, `_conv_rows`
+FAST_SIN = True  # the Snakes' sin^2 by `_sin2` rather than the library's sine
+
+
+@triton.jit
+def _sin2(y, FAST: tl.constexpr):
+    """sin(y)^2 for float32 y. FAST: y is reduced to r within pi / 4 of a multiple k of pi / 2 (pi / 2 in three
+    parts, the first with few bits, so that k times it is exact), sin(r)^2 is a polynomial in r^2 with an error
+    below 1e-8, and an odd k gives 1 minus it. Several times cheaper than the library's sine, and as exact for the
+    |y| below about 1e5 that activations take."""
+    if FAST:
+        k = tl.floor(y * 0.6366197723675814 + 0.5)
+        r = ((y - k * 1.5703125) - k * 4.837512969970703e-4) - k * 7.549789948768648e-8
+        t = r * r
+        p = t * (1.0 + t * (-0.3333333333333333 + t * (0.044444444444444446 + t * (
+            -0.0031746031746031746 + t * (1.4109347442680775e-4 + t * -4.2755579796e-6)))))
+        out = tl.where((k.to(tl.int32) & 1) != 0, 1.0 - p, p)
+    else:
+        s = tl.sin(y)
+        out = s * s
+    return out
 
 TILE_CONFIGS = [triton.Config({"BT": bt, "NB": nb}, num_warps=w, num_stages=2)
                 for bt, nb, w in ((32, 3, 4), (64, 3, 4), (64, 3, 8), (128, 3, 8), (64, 6, 4), (128, 6, 8))]
@@ -32,7 +52,7 @@ ROW_CONFIGS = [triton.Config({"BT": bt, "NB": nb, "TILES": n}, num_warps=w, num_
 @triton.autotune(configs=TILE_CONFIGS, key=["C"])
 @triton.jit
 def _conv_snake(U, W, BIAS, A, R, H, T, ROWS, D,
-                C: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, NB: tl.constexpr):
+                C: tl.constexpr, K: tl.constexpr, FAST: tl.constexpr, BT: tl.constexpr, NB: tl.constexpr):
     """H[n, :] = snake(BIAS + sum_j U[n + (j - K // 2) D, :] @ W[j]) for rows n of sequences of T rows (taps
     outside a sequence are zero). W [K, C, C] (tap, in, out); A, R [C] float32: the Snake's alpha and 1 / alpha."""
     CB: tl.constexpr = C // NB
@@ -51,8 +71,7 @@ def _conv_snake(U, W, BIAS, A, R, H, T, ROWS, D,
             w = tl.load(W + (j * C + cols[:, None]) * C + out[None, :])
             acc = tl.dot(a, w, acc)
     acc += tl.load(BIAS + out)[None, :]
-    s = tl.sin(acc * tl.load(A + out)[None, :])
-    acc += tl.load(R + out)[None, :] * s * s
+    acc += tl.load(R + out)[None, :] * _sin2(acc * tl.load(A + out)[None, :], FAST)
     tl.store(H + rows[:, None] * C + out[None, :], acc.to(H.dtype.element_ty), mask=live[:, None])
 
 
@@ -75,7 +94,7 @@ def _tap(acc, U, rows, t, live, T, shift, cols, w, C: tl.constexpr):
 @triton.autotune(configs=ROW_CONFIGS, key=["C"])
 @triton.jit
 def _conv_rows(U, W, BIAS, A, R, H, T, ROWS, D,
-               C: tl.constexpr, BT: tl.constexpr, NB: tl.constexpr, TILES: tl.constexpr):
+               C: tl.constexpr, FAST: tl.constexpr, BT: tl.constexpr, NB: tl.constexpr, TILES: tl.constexpr):
     """`_conv_snake` for 7 taps, a program keeping its weights while it goes through TILES tiles of BT rows: at
     narrow layers a tile's weights are larger than its activations, and loading them per tile costs more than the
     products. The input channels are taken as two power-of-two groups, 2 C / 3 and C / 3."""
@@ -111,16 +130,15 @@ def _conv_rows(U, W, BIAS, A, R, H, T, ROWS, D,
         acc = _tap(acc, U, rows, t, live, T, 3 * D, c1, p6, C)
         acc = _tap(acc, U, rows, t, live, T, 3 * D, c2, q6, C)
         acc += bias[None, :]
-        s = tl.sin(acc * alpha[None, :])
-        acc += recip[None, :] * s * s
+        acc += recip[None, :] * _sin2(acc * alpha[None, :], FAST)
         tl.store(H + rows[:, None] * C + out[None, :], acc.to(H.dtype.element_ty), mask=live[:, None])
 
 
 @triton.autotune(configs=TILE_CONFIGS, key=["C", "SNAKE", "KEEP", "NEXT"])
 @triton.jit
 def _mix_add(HID, W, BIAS, X, IA, IR, A, R, XO, UO, ROWS,
-             C: tl.constexpr, SNAKE: tl.constexpr, KEEP: tl.constexpr, NEXT: tl.constexpr, BT: tl.constexpr,
-             NB: tl.constexpr):
+             C: tl.constexpr, SNAKE: tl.constexpr, KEEP: tl.constexpr, NEXT: tl.constexpr, FAST: tl.constexpr,
+             BT: tl.constexpr, NB: tl.constexpr):
     """x' = X + BIAS + h @ W with W [C, C] (in, out) and h = HID, or with SNAKE its Snake (alpha IA, 1 / alpha IR,
     rounded to the storage precision as a stored Snake would be). KEEP: XO = x'. NEXT: UO = snake(x') with alpha A
     and 1 / alpha R."""
@@ -135,15 +153,14 @@ def _mix_add(HID, W, BIAS, X, IA, IR, A, R, XO, UO, ROWS,
         h = tl.load(HID + rows[:, None] * C + cols[None, :], mask=live[:, None], other=0.0)
         if SNAKE:
             f = h.to(tl.float32)
-            s = tl.sin(f * tl.load(IA + cols)[None, :])
-            h = (f + tl.load(IR + cols)[None, :] * s * s).to(HID.dtype.element_ty)
+            h = (f + tl.load(IR + cols)[None, :] * _sin2(f * tl.load(IA + cols)[None, :], FAST)).to(
+                HID.dtype.element_ty)
         w = tl.load(W + cols[:, None] * C + out[None, :])
         acc = tl.dot(h, w, acc)
     if KEEP:
         tl.store(XO + index, acc.to(XO.dtype.element_ty), mask=live[:, None])
     if NEXT:
-        s = tl.sin(acc * tl.load(A + out)[None, :])
-        acc += tl.load(R + out)[None, :] * s * s
+        acc += tl.load(R + out)[None, :] * _sin2(acc * tl.load(A + out)[None, :], FAST)
         tl.store(UO + index, acc.to(UO.dtype.element_ty), mask=live[:, None])
 
 
@@ -186,10 +203,12 @@ class Unit(nn.Module):
         rows = batch * length
         if self.mode == "rows":
             grid = lambda meta: (triton.cdiv(rows, meta["BT"] * meta["TILES"]), meta["NB"])  # noqa: E731
-            _conv_rows[grid](u, self.w, self.b, self.a, self.r, h, length, rows, self.dilation, C=channels)
+            _conv_rows[grid](u, self.w, self.b, self.a, self.r, h, length, rows, self.dilation, C=channels,
+                             FAST=FAST_SIN)
         else:
             grid = lambda meta: (triton.cdiv(rows, meta["BT"]), meta["NB"])  # noqa: E731
-            _conv_snake[grid](u, self.w, self.b, self.a, self.r, h, length, rows, self.dilation, C=channels, K=7)
+            _conv_snake[grid](u, self.w, self.b, self.a, self.r, h, length, rows, self.dilation, C=channels, K=7,
+                              FAST=FAST_SIN)
 
     def mix(self, h: Tensor, x: Tensor, x_out: Tensor, u_out: Tensor, snake: bool) -> None:
         """x_out = x + mix(h), or with snake=True x + mix(snake(h)), written if the unit keeps its output, and
@@ -198,7 +217,7 @@ class Unit(nn.Module):
         rows = batch * length
         grid = lambda meta: (triton.cdiv(rows, meta["BT"]), meta["NB"])  # noqa: E731
         _mix_add[grid](h, self.m, self.mb, x, self.a, self.r, self.na, self.nr, x_out, u_out, rows, C=channels,
-                       SNAKE=snake, KEEP=self.keep, NEXT=True)
+                       SNAKE=snake, KEEP=self.keep, NEXT=True, FAST=FAST_SIN)
 
     def tune(self, elements: int = 2**25) -> None:
         """Let the kernels choose their configurations now, on scratch tensors: the first call with a channel
