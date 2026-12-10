@@ -84,7 +84,7 @@ MT-Sidon is three networks: the diarizer, the conditioner (w2v-BERT 2.0's 24 lay
 row per speaker) and the waveform decoder (one row per speaker). In the public implementation the conditioner and
 the decoder take about half of the time each.
 
-| stage (ms) | 3 s, 1 speaker | 30 s, 2 speakers | 120 s, 4 speakers |
+| stage (ms, best of five) | 3 s, 1 speaker | 30 s, 2 speakers | 120 s, 4 speakers |
 |---|---|---|---|
 | diarizer: public / here | 8.3 / 2.0 | 9.0 / 2.5 | 21.1 / 4.7 |
 | conditioner: public / here | 17.2 / 2.4 | 137 / 11.0 | 1650 / 120 |
@@ -162,8 +162,11 @@ every input. On 120 s and 4 speakers (7.06 × 10¹³ operations):
 |---|---|---|
 | before this work (cuDNN decoder, float32 diarizer, tracks copied from pageable memory) | 342 ms | 20.9 % |
 | now | 251 ms | 28.4 % |
-| conditioner pass alone (4.24 × 10¹³ operations) | 120 ms | 36 % |
-| decoder alone (2.82 × 10¹³ operations) | 111 ms | 26 % |
+| conditioner pass alone (4.24 × 10¹³ operations) | 127 ms | 34 % |
+| decoder alone (2.82 × 10¹³ operations) | 113 ms | 25 % |
+
+These are medians, and a stage takes the same time alone and inside a call (`tools/probe_stage.py`). The best
+runs of the two stages are 116 and 110 ms.
 
 Why it stops there, on this GPU:
 
@@ -180,11 +183,13 @@ Why it stops there, on this GPU:
   of a copy's rate, and the kernels `torch.compile` generates for the same passes are slower (0.45 and 0.60 ms
   against 0.16 and 0.28 ms at 96 channels). The diarizer and the copies take 9 ms.
 
-With every matrix product, attention product and convolution at the best rate measured for it and nothing else
-running, the 120 s input would take about 155 ms (46 %). With the passes above it is about 220 ms (32 %). The
-measured 251 ms adds the first decoder block in cuDNN, the context repeated between decoder pieces and what lies
-between the kernels. Short inputs are far below that because their time is the fixed cost of a call (about 7 ms),
-not arithmetic.
+So 50 % is out of reach for this model on this GPU, whatever the kernels: if every counted operation ran at the
+best rate a library reaches here (about 630 TFLOPS, 64 % of the peak), the arithmetic of the 120 s input would
+take 112 ms, and the 54 ms of passes without counted arithmetic make that 166 ms, which is 43 %. The parts as
+they are measured in their best runs add up to about 238 ms (matrix products 45, attention 55, the conditioner's
+other passes 18, the decoder's convolutions about 84 and its Snakes and sums 27, the diarizer and the copies 9),
+which is 30 %, and the median call takes 251 ms. Short inputs are far below that because their time is the fixed
+cost of a call (about 7 ms), not arithmetic.
 
 ## Accuracy
 
@@ -234,17 +239,17 @@ Choices made on these measurements:
   configuration a transcript can change too, as the table shows.) The one-engine TensorRT decoder is at 32 dB,
   PyTorch in float16 at 38 dB.
 - **Diarizer in float16**: 3 ms faster at 3 s and 16 ms at 120 s than the float32 engine. The same activities on
-  all 12 inputs. Its probabilities differ from the public implementation's by up to 0.013 (0.05 in the streaming
-  pass, where 0.015 % of the frames change side of 0.5 and the detected channels stay the same).
+  the 11 inputs of one pass. Its probabilities differ from the public implementation's by up to 0.013 (0.05 in
+  the streaming pass, where 0.015 % of the frames change side of 0.5 and the detected channels stay the same).
   `diarizer_dtype="float32"` is the option for probabilities closer to the public implementation's.
 - **Padding**: with the conditioner in float32, inputs whose shape is padded to a bucket agree with the public
   implementation as closely as the others (latents at 115 to 123 dB).
 
 ## First calls
 
-- Loading takes 20 to 35 s. The TensorRT engines (the diarizer's, and 21 small ones for the decoder's
-  convolutions) are built on first use, about a minute, once per GPU model and TensorRT version, and cached under
-  `~/.cache/mtsidon_fast` (`MTSIDON_FAST_CACHE`).
+- Loading takes 10 to 35 s. The TensorRT engines (the diarizer's, and 21 small ones for the decoder's
+  convolutions) are built on first use, once per GPU model and TensorRT version, and cached under
+  `~/.cache/mtsidon_fast` (`MTSIDON_FAST_CACHE`). Loads that built the decoder's engines took 64 to 75 s.
 - The first call compiles the layers: about 23 s, then 1 to 3.5 s for each of the next few shapes, until the
   compiled code covers them. After that a new shape bucket costs less than 0.15 s, once.
 - On the 200 utterances above (each a different length) the steady rate was 449 times real time, and 46 with the
@@ -281,7 +286,8 @@ uv run pytest                      # tests/test_gpu.py needs a GPU, and MTSIDON_
 - `tools/bench_conditioner.py`, `tools/bench_decoder.py`, `tools/bench_matmul.py`, `tools/profile_conditioner.py`:
   the conditioner by shape and by kernel, the decoder's backends, the matrix-product ceiling.
 - `tools/probe_*.py`: the measurements behind the choices above (the decoder operation by operation and as whole
-  decodes, convolutions as engines, the elementwise kernels, the attention's exponential and its backends).
+  decodes, convolutions as engines, the elementwise kernels, the attention's exponential and its backends, a
+  stage alone and inside a call).
 - `scripts/`: the same as PBS jobs.
 
 ## License
