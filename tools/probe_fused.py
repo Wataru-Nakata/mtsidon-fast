@@ -47,7 +47,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default=os.environ.get("MTSIDON_FAST_MODEL", "sarulab-speech/MT-Sidon"))
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--shapes", default="1x150,1x782,2x782,4x766,4x782,8x782,8x150")
+    parser.add_argument("--shapes", default="1x150,1x782,4x782,8x782,1x3032,2x1532")
     parser.add_argument("--peak", type=float, default=989e12)
     args = parser.parse_args()
     torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = False
