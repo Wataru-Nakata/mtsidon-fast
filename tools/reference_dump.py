@@ -3,6 +3,8 @@ cases of tools/cases.py and save what each stage produced, with its warm time on
 
   python tools/reference_dump.py --model <release dir> --diarizer <Nemotron-3-Diarization.nemo> --out <dir>
 
+--model and --diarizer default to MTSIDON_FAST_MODEL and MTSIDON_FAST_DIARIZER.
+
 Runs in an environment with `sidon` importable. Each case gives <out>/<name>.pt: the raw input (as read, with its
 rate), the prepared waveform, the input features, the diarizer's probabilities, the activities, the encoder
 output (inputs of at most 30 s), the latents and the waveforms; times.json has the stage times. The staged calls
@@ -11,6 +13,7 @@ are checked against the public entry points (separate_window, separate_known, se
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -91,8 +94,8 @@ def window(model, wave, mode, clock, keep_condition):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--diarizer")
+    parser.add_argument("--model", default=os.environ.get("MTSIDON_FAST_MODEL"))
+    parser.add_argument("--diarizer", default=os.environ.get("MTSIDON_FAST_DIARIZER"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cases", default="all")
     parser.add_argument("--repeat", type=int, default=3, help="timed runs per case after one warm-up")
