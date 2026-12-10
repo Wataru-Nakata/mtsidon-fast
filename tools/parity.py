@@ -52,6 +52,8 @@ def main():
     parser.add_argument("--tag", default=None)
     parser.add_argument("--cases", default=None, help="comma-separated case names (default: every dump)")
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--peak", type=float, default=None,
+                        help="the GPU's peak operations per second for the utilization (default: an H200's FP16)")
     args = parser.parse_args()
 
     from mtsidon_fast import MTSidon
@@ -68,6 +70,13 @@ def main():
               "load_seconds": time.perf_counter() - t0, "cases": {}}
     reference = json.loads((args.refs / "times.json").read_text())["cases"]
     mean, std = m.conditioner.mean, m.conditioner.std
+    from mtsidon_fast.flops import H200_FP16_DENSE
+
+    peak = args.peak or H200_FP16_DENSE
+    report["peak"] = peak
+    report["work"] = {"conditioner_weights_per_frame": m.conditioner.work[0], "attention": m.conditioner.work[1:],
+                      "decoder_per_frame": m.decoder.per_frame}
+    print("work per frame:", json.dumps(report["work"]))
     names = args.cases.split(",") if args.cases else sorted(p.stem for p in args.refs.glob("*.pt") if p.stem != "silence")
     if (args.refs / "silence.pt").exists():
         ref_silence = torch.load(args.refs / "silence.pt")["silence"]
@@ -131,6 +140,7 @@ def main():
             _, stages["decoder"] = timed(lambda: m.decoder(z), args.repeat)
             entry["stages"] = stages
             _, entry["end_to_end"] = timed(lambda: m.separate(raw, rate, speakers=speakers), args.repeat)
+            work = lambda: m.separate(raw, rate, speakers=speakers)  # noqa: E731
             if mode == "given":
                 _, entry["end_to_end_given"] = timed(
                     lambda: m.restore(raw, rate, activities=pairs[channels], others=pairs[rest]), args.repeat)
@@ -148,7 +158,18 @@ def main():
                 entry["snr"] = snr(out.tracks, ref_waves)
                 entry["track_snr"] = [snr(a, b) for a, b in zip(out.tracks, ref_waves)]
             _, entry["end_to_end"] = timed(lambda: m.separate(raw, rate), max(2, args.repeat // 2))
+            work = lambda: m.separate(raw, rate)  # noqa: E731
         entry["rtfx"] = entry["seconds"] / entry["end_to_end"]
+        # utilization: the arithmetic of one call (mtsidon_fast.flops) over its time and the GPU's peak
+        m.conditioner.flops = m.decoder.flops = 0
+        work()
+        flops = {"conditioner": m.conditioner.flops, "decoder": m.decoder.flops}
+        entry["flops"] = flops
+        entry["mfu"] = sum(flops.values()) / entry["end_to_end"] / peak
+        entry["stage_mfu"] = {k: flops[k] / entry["stages"][k] / peak for k in flops if entry.get("stages", {}).get(k)}
+        on_gpu, m.output_device = m.output_device, m.device
+        _, entry["end_to_end_on_gpu"] = timed(work, 3)  # without the copy of the results to the CPU
+        m.output_device = on_gpu
         ref = reference.get(name)
         if ref:
             entry["reference_end_to_end"] = ref["end_to_end"]

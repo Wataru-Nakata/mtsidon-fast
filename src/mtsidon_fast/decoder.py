@@ -22,6 +22,7 @@ import torch
 from torch import Tensor, nn
 
 from .audio import HOP
+from .flops import decoder_per_frame
 from .modules import Decoder
 
 EXPORT_VERSION = 3  # bump whenever the exported graph changes
@@ -72,6 +73,8 @@ class WaveDecoder:
         self.device = next(decoder.parameters()).device
         self.backend, self.chunk, self.context, self.max_rows = backend, chunk, context, max_rows
         self.latent = decoder.model[0].in_channels
+        self.per_frame = decoder_per_frame(decoder)  # multiply-adds per latent frame (flops.py)
+        self.flops = 0  # of the calls so far
         if backend == "trt":
             from . import trt
 
@@ -112,6 +115,7 @@ class WaveDecoder:
         """Raw latents [K, T, D] (float32) -> [K, 480 T] float32; the last 13 samples are zero (the decoder gives
         480 T - 13)."""
         rows, frames, _ = latents.shape
+        self.flops += 2 * rows * frames * self.per_frame
         z = latents.float().transpose(1, 2)  # [K, D, T]
         out = torch.zeros(rows, frames * HOP, device=latents.device)
         chunk = frames if frames <= self.chunk + 2 * self.context else self.chunk  # one piece when it fits

@@ -18,6 +18,8 @@ import math
 import torch
 from torch import Tensor, nn
 
+from .flops import conditioner_flops, weights_per_frame
+
 
 class Conditioner:
     """conditioner(features [R, T, 160], target [R, T], background [R, T]) -> raw latents [R, T, D] (float32).
@@ -36,6 +38,11 @@ class Conditioner:
         self.dtype = dtype
         model = model.eval().requires_grad_(False)
         model.config.layerdrop = 0.0
+        config = model.config
+        # for utilization figures (flops.py): the work of a pass, and what the calls so far have done
+        self.work = (weights_per_frame(model, kernels, readout), config.num_hidden_layers, config.hidden_size,
+                     config.left_max_position_embeddings + config.right_max_position_embeddings + 1)
+        self.flops = 0
         if fast_kernels:
             import w2vbert_fast
 
@@ -128,6 +135,7 @@ class Conditioner:
         if rows > most:
             return torch.cat([self(features[a:a + most], target[a:a + most], background[a:a + most])
                               for a in range(0, rows, most)])
+        self.flops += conditioner_flops(*self.work, rows, frames)
         if not self.graphs:
             return self._forward(features, target, background, None)
         bucket, padded = self._bucket(rows, frames)
