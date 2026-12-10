@@ -10,24 +10,24 @@ It runs the released weights, with two ways to say who speaks when:
 - `restore(audio, activities=...)` or `restore(audio, segments=...)`: the diarization is given, as frame-level
   activities or as segments (an RTTM file, for example). The diarizer is not loaded.
 
-On one NVIDIA H200 it is about 4 to 8 times faster than MT-Sidon's public implementation, and it has an exact mode that
+On one NVIDIA H200 it is about 4 to 9 times faster than MT-Sidon's public implementation, and it has an exact mode that
 reproduces that implementation to rounding.
 
 <!-- speed table: tools/parity.py, fast mode -->
 | input | speakers | public implementation | mtsidon-fast | speed-up | times real time |
 |---|---|---|---|---|---|
-| 3 s | 1 | 44.8 ms | 12.1 ms | 3.7 | 247 |
-| 10 s | 1 | 65.5 ms | 14.0 ms | 4.7 | 715 |
-| 30 s | 2 | 302 ms | 41.8 ms | 7.2 | 717 |
-| 30 s | 6 (`speakers=6`) | 889 ms | 121 ms | 7.4 | 249 |
-| 60 s | 2 | 644 ms | 86.2 ms | 7.5 | 696 |
-| 120 s | 4 | 2923 ms | 352 ms | 8.3 | 341 |
-| 300 s (30 s windows) | 4 | 4913 ms | 737 ms | 6.7 | 408 |
+| 3 s | 1 | 44.8 ms | 11.8 ms | 3.8 | 254 |
+| 10 s | 1 | 65.5 ms | 13.7 ms | 4.8 | 732 |
+| 30 s | 2 | 302 ms | 40.5 ms | 7.5 | 741 |
+| 30 s | 6 (`speakers=6`) | 889 ms | 114 ms | 7.8 | 264 |
+| 60 s | 2 | 644 ms | 81.5 ms | 7.9 | 736 |
+| 120 s | 4 | 2923 ms | 325 ms | 9.0 | 369 |
+| 300 s (30 s windows) | 4 | 4913 ms | 668 ms | 7.4 | 450 |
 
 End to end from a waveform on the GPU to the tracks, built-in diarizer included, in steady state (see
 [First calls](#first-calls)). Both columns were measured on the same GPU, the public implementation in float32 as
-released. Times vary by several percent between runs (the 120 s input took 325, 342 and 352 ms in three runs),
-and the tables below come from different runs. Peak GPU memory over these inputs: 5.2 GB (public implementation:
+released. Times vary by several percent between runs (the 120 s input took 325 to 352 ms over four runs), and
+the tables below come from different runs. Peak GPU memory over these inputs: about 5 GB (public implementation:
 22.1 GB).
 
 ## Install
@@ -86,9 +86,9 @@ the decoder take about half of the time each.
 
 | stage (ms) | 3 s, 1 speaker | 30 s, 2 speakers | 120 s, 4 speakers |
 |---|---|---|---|
-| diarizer: public / here | 8.3 / 5.0 | 9.0 / 6.8 | 21.1 / 20.3 |
-| conditioner: public / here | 17.2 / 2.6 | 137 / 11.1 | 1650 / 121 |
-| decoder: public / here | 8.6 / 2.6 | 147 / 21.9 | 1233 / 181 |
+| diarizer: public / here | 8.3 / 5.2 | 9.0 / 6.8 | 21.1 / 20.4 |
+| conditioner: public / here | 17.2 / 2.6 | 137 / 11.0 | 1650 / 120 |
+| decoder: public / here | 8.6 / 2.3 | 147 / 20.5 | 1233 / 168 |
 
 **Conditioner.** Half precision. [w2v-bert-fast](https://github.com/Wataru-Nakata/w2v-bert-fast)'s fused Triton
 kernels for the relative-position attention and the causal depthwise convolution. Each layer compiled with
@@ -162,6 +162,11 @@ large-v3, speaker similarity by WavLM-SV against the clean utterance.
 The transcripts of the default mode and of exact mode are the same for all 200 single utterances and differ for 4
 of the 200 mixtures (185 against 178 word errors in 8880 words). The median difference between the two modes'
 waveforms is 32 dB below the signal.
+
+**A given diarization.** `restore()` with the activities that `separate()` used, on the same two sets: given as
+probabilities, 1.69 % and 2.06 %; cut at 0.5, which is what segments or an RTTM file give, 1.71 % and 2.02 %.
+Similarity is 0.985 and 0.980 in both. The waveforms are not the ones of `separate()` (a median of 35 dB below the
+signal with probabilities, 19 to 24 dB with binary activities), but they are as accurate.
 
 Choices made on these measurements:
 
