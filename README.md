@@ -10,25 +10,25 @@ It runs the released weights, with two ways to say who speaks when:
 - `restore(audio, activities=...)` or `restore(audio, segments=...)`: the diarization is given, as frame-level
   activities or as segments (an RTTM file, for example). The diarizer is not loaded.
 
-On one NVIDIA H200 it is about 4 to 9 times faster than MT-Sidon's public implementation, and it has an exact mode that
-reproduces that implementation to rounding.
+On one NVIDIA H200 it is about 6 to 12 times faster than MT-Sidon's public implementation, and it has an exact mode
+that reproduces that implementation to rounding.
 
-<!-- speed table: tools/parity.py, fast mode -->
-| input | speakers | public implementation | mtsidon-fast | speed-up | times real time |
-|---|---|---|---|---|---|
-| 3 s | 1 | 44.8 ms | 11.8 ms | 3.8 | 254 |
-| 10 s | 1 | 65.5 ms | 13.7 ms | 4.8 | 732 |
-| 30 s | 2 | 302 ms | 40.5 ms | 7.5 | 741 |
-| 30 s | 6 (`speakers=6`) | 889 ms | 114 ms | 7.8 | 264 |
-| 60 s | 2 | 644 ms | 81.5 ms | 7.9 | 736 |
-| 120 s | 4 | 2923 ms | 325 ms | 9.0 | 369 |
-| 300 s (30 s windows) | 4 | 4913 ms | 668 ms | 7.4 | 450 |
+<!-- speed table: tools/parity.py, fast mode (scripts/run_final.sh) -->
+| input | speakers | public implementation | mtsidon-fast | speed-up | times real time | utilization |
+|---|---|---|---|---|---|---|
+| 3 s | 1 | 44.8 ms | 7.6 ms | 5.9 | 395 | 4.7 % |
+| 10 s | 1 | 65.5 ms | 9.2 ms | 7.1 | 1090 | 13.2 % |
+| 30 s | 2 | 302 ms | 30.0 ms | 10.1 | 1000 | 25.3 % |
+| 30 s | 6 (`speakers=6`) | 889 ms | 93.7 ms | 9.5 | 320 | 24.3 % |
+| 60 s | 2 | 644 ms | 60.6 ms | 10.6 | 990 | 26.5 % |
+| 120 s | 4 | 2923 ms | 252 ms | 11.6 | 477 | 28.3 % |
+| 300 s (30 s windows) | 4 | 4913 ms | 451 ms | 10.9 | 666 | 24.7 % |
 
 End to end from a waveform on the GPU to the tracks, built-in diarizer included, in steady state (see
 [First calls](#first-calls)). Both columns were measured on the same GPU, the public implementation in float32 as
-released. Times vary by several percent between runs (the 120 s input took 325 to 352 ms over four runs), and
-the tables below come from different runs. Peak GPU memory over these inputs: about 5 GB (public implementation:
-22.1 GB).
+released. The times here are the median of nine calls (the 120 s input: 246 to 257 ms, with medians of 250.6 to
+251.9 ms in four processes). The utilization is explained [below](#utilization). Peak GPU memory over these inputs:
+3.9 GB (public implementation: 22.1 GB).
 
 ## Install
 
@@ -86,9 +86,9 @@ the decoder take about half of the time each.
 
 | stage (ms) | 3 s, 1 speaker | 30 s, 2 speakers | 120 s, 4 speakers |
 |---|---|---|---|
-| diarizer: public / here | 8.3 / 5.2 | 9.0 / 6.8 | 21.1 / 20.4 |
-| conditioner: public / here | 17.2 / 2.6 | 137 / 11.0 | 1650 / 120 |
-| decoder: public / here | 8.6 / 2.3 | 147 / 20.5 | 1233 / 168 |
+| diarizer: public / here | 8.3 / 2.0 | 9.0 / 2.5 | 21.1 / 4.7 |
+| conditioner: public / here | 17.2 / 2.4 | 137 / 11.0 | 1650 / 120 |
+| decoder: public / here | 8.6 / 1.5 | 147 / 12.8 | 1233 / 111 |
 
 **Conditioner.** Half precision. [w2v-bert-fast](https://github.com/Wataru-Nakata/w2v-bert-fast)'s fused Triton
 kernels for the relative-position attention and the causal depthwise convolution. Each layer compiled with
@@ -97,44 +97,94 @@ shape as a CUDA graph and replayed. Shapes are rounded up to buckets (25 frames;
 padding is masked, so a few graphs serve every input and the valid positions do not change.
 
 **Decoder.** The decoder is a stack of convolutions and Snake activations, `x + sin(αx)² / α`. At 24 kHz a Snake is
-several elementwise passes over hundreds of megabytes: in a TensorRT engine of the decoder, 23 of 32 ms are spent in
-them and 9 ms in the convolutions (4 speakers, 15 s). Here every Snake is one Triton kernel that reads each element
-once and writes it once, in place where it can, computing in float32 on float16 storage: 3.9 ms for all Snakes,
-against 19 ms as PyTorch operations. The convolutions run in cuDNN in half precision on channels-last tensors.
-Two of cuDNN's choices are replaced, each where the alternative is at least 1.5 times faster when both are timed
-as the model is loaded.
-Dilated convolutions, some of which cuDNN runs hundreds of times slower than undilated ones in half precision
-(132 ms against 0.19 ms for one of them), are computed as undilated convolutions on a view of the same memory
-(`mtsidon_fast.fused.Phased`). The last convolution gets eight output channels instead of one (0.16 ms against
-1.04 ms). Long latents are decoded in pieces of 15 s with 16 frames of context, which gives the samples of a
-single decode.
+several elementwise passes over hundreds of megabytes: in a TensorRT engine of the whole decoder, 23 of 32 ms are
+spent in them and 9 ms in the convolutions (4 speakers, 15 s). Here the decoder is taken apart:
+
+- **Snakes: two Triton kernels.** One for a Snake, one for the sum that ends a residual unit together with the
+  Snake that follows it. They read each element once and write it once, in place where they can, computing in
+  float32 on float16 storage, and index the memory flat (a channel is an offset modulo the channel count): 3.5 TB/s
+  where a plain copy moves 4.0. In half precision `sin²` is a polynomial after a range reduction, as exact in
+  float32 as the library's sine.
+- **Convolutions: one-layer TensorRT engines**, each reading and writing the channels-last tensors of the kernels
+  directly (no format conversion). For these shapes TensorRT's half-precision convolutions are faster than cuDNN's
+  (the 7-tap convolutions of one decode: 5.6 against 8.6 ms), but they accumulate in half precision, which costs the
+  more the wider the layer. So the first block (1536 to 768 channels) stays in cuDNN and the other three use
+  engines: see [Accuracy](#accuracy). A shape outside an engine's profile runs in cuDNN.
+- **cuDNN, where it is used**: half precision, channels-last, and two of its choices replaced, each where the
+  alternative is at least 1.5 times faster when both are timed as the model is loaded. Dilated convolutions, some
+  of which cuDNN runs hundreds of times slower than undilated ones in half precision (132 ms against 0.19 ms for
+  one of them), are computed as undilated convolutions on a view of the same memory (`mtsidon_fast.fused.Phased`).
+  The last convolution gets eight output channels instead of one (0.16 ms against 1.04 ms).
+- Long latents are decoded in pieces of 60 s with 16 frames of context, which gives the samples of a single decode.
 
 **Diarizer.** [nemotron-diar-trt](https://github.com/Wataru-Nakata/nemotron-diar-trt)'s TensorRT encoder, in
-float32, and its streaming pass for long recordings.
+float16, and its streaming pass for long recordings.
+
+**Results.** The tracks are copied to the CPU through page-locked memory (20 ms less at 120 s and 4 speakers).
+`output_device="cuda"` leaves them on the GPU.
 
 What each part buys, end to end, with one part changed at a time:
 
 | configuration (ms) | 3 s, 1 speaker | 30 s, 2 speakers | 120 s, 4 speakers |
 |---|---|---|---|
-| default | 11.4 | 42.4 | 342 |
-| no CUDA graphs (`graphs=False`) | 21.6 | 43.8 | 340 |
-| layers not compiled (`compile=False`) | 12.5 | 44.8 | 357 |
-| transformers' attention and convolution, not compiled (`fast_kernels=False`) | 14.1 | 97.9 | 1315 |
-| conditioner in float32 (`dtype="float32"`) | 20.7 | 165 | 1686 |
-| decoder: TensorRT engine, float16 (`decoder_backend="trt"`) | 11.3 | 50.8 | 422 |
-| decoder: PyTorch, float16 | 13.7 | 91.2 | 729 |
-| decoder: PyTorch, float32 | 18.6 | 167 | 1373 |
-| diarizer: TensorRT float16 (`diarizer_dtype="float16"`) | 8.9 | 37.8 | 321 |
-| diarizer: PyTorch (`diarizer_backend="torch"`) | 14.5 | 43.9 | 342 |
+| default | 7.6 | 30.0 | 251 |
+| no CUDA graphs (`graphs=False`) | 19.7 | 32.4 | 253 |
+| layers not compiled (`compile=False`) | 8.9 | 32.5 | 266 |
+| transformers' attention and convolution, not compiled (`fast_kernels=False`) | 9.7 | 84.7 | 1221 |
+| conditioner in float32 (`dtype="float32"`) | 16.4 | 156 | 1590 |
+| decoder: cuDNN convolutions only (`decoder_options={"engines": False}`) | 7.6 | 36.0 | 291 |
+| decoder: engines in all four blocks (`decoder_options={"engine_blocks": (0, 1, 2, 3)}`) | 7.4 | 30.1 | 251 |
+| decoder: one TensorRT engine, float16 (`decoder_backend="trt"`) | 7.9 | 48.3 | 395 |
+| decoder: PyTorch, float16 | 10.2 | 86.9 | 721 |
+| decoder: PyTorch, float32 | 15.1 | 165 | 1369 |
+| diarizer: TensorRT float32 (`diarizer_dtype="float32"`) | 10.6 | 35.2 | 268 |
+| diarizer: PyTorch (`diarizer_backend="torch"`) | 12.5 | 35.9 | 268 |
 
 The four techniques, where each is used and where it is not:
 
 | technique | used for | measured effect | not used for |
 |---|---|---|---|
-| Triton kernels | the conditioner's attention and convolution; the decoder's Snake | conditioner 1101 → 138 ms (120 s, 4 speakers); Snakes 19 → 3.9 ms (15 s, 4 speakers) | the decoder's convolutions: cuDNN's are faster |
-| CUDA graph replay | the conditioner pass | 12.8 → 2.6 ms at 3 s; nothing from about 30 s on, where the pass is bound by its arithmetic | the decoder: its shapes follow the input length exactly, so they are not bucketed. A graph could remove at most the fixed cost of a decode, about 1.6 ms per call, which matters below about 10 s |
-| TensorRT | the diarizer's encoder; the decoder, as an option | diarizer 8.9 → 5.0 ms at 3 s (2.2 ms in float16) | the decoder by default: 255 ms against 181 ms (120 s, 4 speakers), because the engine runs a Snake as several passes, with format conversions around the convolutions when the Snake is given to it as one layer. The conditioner: not tried, an engine would run the attention as transformers writes it |
-| one kernel for a whole pass ("megakernel") | nothing: not built | its ceiling was measured instead. A replayed conditioner pass with almost nothing to compute (0.5 s, one row) takes 2.2 ms, against 10.2 ms launched kernel by kernel. That 2.2 ms is all a single kernel could remove, and only on the shortest inputs: from 30 s on the pass costs 0.2 to 0.3 ms per second of audio and row. For the decoder the same ceiling is its fixed cost, about 1.6 ms per call. The Snake kernel is the decoder's fused kernel | |
+| Triton kernels | the conditioner's attention and convolution; the decoder's Snakes and sums | conditioner 1101 → 138 ms (120 s, 4 speakers); Snakes 19 → 3.9 ms (15 s, 4 speakers) | the decoder's convolutions: one written in Triton took 1.27 ms where cuDNN takes 0.84 and TensorRT 0.42 (96 channels, 4 × 367,680 samples) |
+| CUDA graph replay | the conditioner pass | 19.7 → 7.6 ms end to end at 3 s; nothing from about 30 s on, where the pass is bound by its arithmetic | the decoder: its shapes follow the input length exactly, so they are not bucketed. A graph could remove at most the fixed cost of a decode, about 1.5 ms per call, which matters below about 10 s |
+| TensorRT | the diarizer's encoder; the decoder's convolutions, one engine each | diarizer 8.9 → 5.0 ms at 3 s (2.0 ms in float16); decoder 151 → 111 ms (120 s, 4 speakers) | the whole decoder as one engine: 395 ms against 251 ms end to end (120 s, 4 speakers), because an engine runs a Snake as several passes, with format conversions around the convolutions when the Snake is given to it as one layer. The conditioner: not tried, an engine would run the attention as transformers writes it |
+| one kernel for a whole pass ("megakernel") | nothing | two were measured. For the conditioner, the ceiling: a replayed pass with almost nothing to compute (0.5 s, one row) takes 2.2 ms, against 10.2 ms launched kernel by kernel. That 2.2 ms is all a single kernel could remove, and only on the shortest inputs. For the decoder, one kernel for everything between two dilated convolutions (Snake, 1-tap convolution on tensor cores, sum, Snake) was built and removed: 0.62 ms at 96 channels and 1.16 ms at 768, against 0.62 and 0.17 ms for the separate passes that are there now | |
+
+## Utilization
+
+The last column of the first table is the model FLOPs utilization: the arithmetic of the two networks' linear
+layers, convolutions and attention products (2 operations per multiply-add, valid frames only; the padding, the
+context repeated between decoder pieces, the Snakes, the normalizations and the diarizer are not counted) over the
+end-to-end time and over 989 TFLOPS, the dense half-precision peak of an H200's tensor cores
+([NVIDIA](https://www.nvidia.com/en-us/data-center/h200/): 1,979 with sparsity). `tools/parity.py` reports it for
+every input. On 120 s and 4 speakers (7.06 × 10¹³ operations):
+
+| | time | utilization |
+|---|---|---|
+| before this work (cuDNN decoder, float32 diarizer, tracks copied from pageable memory) | 342 ms | 20.9 % |
+| now | 251 ms | 28.4 % |
+| conditioner pass alone (4.24 × 10¹³ operations) | 120 ms | 36 % |
+| decoder alone (2.82 × 10¹³ operations) | 111 ms | 26 % |
+
+Why it stops there, on this GPU:
+
+- **Matrix products** are 45 ms of the conditioner pass and run at cuBLAS's own rate for these shapes, 593 to 631
+  TFLOPS, which is 60 to 64 % of the peak (`tools/bench_matmul.py`). TensorRT's best convolution reaches the same
+  rate (636 TFLOPS at 768 channels) and falls to 440 at 96 channels, where the layer is bound by the memory it reads
+  and writes.
+- **Attention** is 55 ms: 2.3 ms per layer at 4 × 6,000 frames. PyTorch's FlashAttention kernel took 1.5 and 2.0 ms
+  in two runs on the same shape *without* the relative-position term this model needs. w2v-bert-fast's decomposition into two
+  causal FlashAttention passes and a band was measured too: 165 ms for the pass instead of 122. In the kernel, the
+  exponential is 22 % of the time, and a polynomial for it was slower (3.55 against 2.62 ms).
+- **What is not arithmetic.** The Snakes and sums of the decoder take about 27 ms, and the normalizations,
+  activations and depthwise convolutions of the conditioner about 18 ms. The decoder's kernels move memory at 87 %
+  of a copy's rate, and the kernels `torch.compile` generates for the same passes are slower (0.45 and 0.60 ms
+  against 0.16 and 0.28 ms at 96 channels). The diarizer and the copies take 9 ms.
+
+With every matrix product, attention product and convolution at the best rate measured for it and nothing else
+running, the 120 s input would take about 155 ms (46 %). With the passes above it is about 220 ms (32 %). The
+measured 251 ms adds the first decoder block in cuDNN, the context repeated between decoder pieces and what lies
+between the kernels. Short inputs are far below that because their time is the fixed cost of a call (about 7 ms),
+not arithmetic.
 
 ## Accuracy
 
@@ -142,10 +192,10 @@ The four techniques, where each is used and where it is not:
 compile=False, fast_kernels=False`) performs the public implementation's computation. Against that implementation
 on 12 inputs (3 s to 300 s, 1 to 6 speakers, 16 and 44.1 kHz, detected, counted and given speakers): the same
 speakers in the same order, equal activities, the diarizer's probabilities equal (within 1e-4 in the streaming
-pass, no frame on the other side of 0.5), latents at 133 to 148 dB, waveforms at 73 to 100 dB.
+pass, no frame on the other side of 0.5), latents at 133 to 148 dB, waveforms at 73 to 101 dB.
 
 **Default mode**, against the public implementation on the same inputs: the same speakers and equal activities,
-latents at 43 to 59 dB, waveforms at 26 to 38 dB. The decoder turns a latent difference into a waveform difference
+latents at 43 to 59 dB, waveforms at 25 to 39 dB. The decoder turns a latent difference into a waveform difference
 about 20 dB larger, so what the difference does to the result was measured on speech: 200 utterances of LibriSpeech
 test-clean restored as one speaker, and 200 mixtures of two of them restored as two, transcribed with Whisper
 large-v3, speaker similarity by WavLM-SV against the clean utterance.
@@ -153,57 +203,68 @@ large-v3, speaker similarity by WavLM-SV against the clean utterance.
 | | one speaker: WER | similarity | two speakers: WER | similarity |
 |---|---|---|---|---|
 | clean utterances | 1.55 % | | | |
-| exact mode | 1.69 % | 0.985 | 2.00 % | 0.980 |
-| default | 1.69 % | 0.985 | 2.08 % | 0.980 |
-| default, TensorRT decoder | 1.69 % | 0.985 | 2.07 % | 0.980 |
-| default, conditioner in bfloat16 | 1.69 % | 0.985 | 2.08 % | 0.980 |
-| default, diarizer in float16 | 1.69 % | 0.985 | 2.06 % | 0.980 |
+| exact mode | 1.67 % | 0.985 | 2.00 % | 0.980 |
+| default | 1.69 % | 0.985 | 2.06 % | 0.980 |
+| default, cuDNN convolutions only in the decoder | 1.69 % | 0.985 | 2.05 % | 0.980 |
+| default, engines in all four decoder blocks | 1.69 % | 0.985 | 2.05 % | 0.980 |
+| default, one TensorRT engine as decoder | 1.69 % | 0.985 | 2.06 % | 0.980 |
+| default, conditioner in bfloat16 | 1.69 % | 0.985 | 2.05 % | 0.980 |
+| default, diarizer in float32 | 1.69 % | 0.985 | 2.08 % | 0.980 |
 
-The transcripts of the default mode and of exact mode are the same for all 200 single utterances and differ for 4
-of the 200 mixtures (185 against 178 word errors in 8880 words). The median difference between the two modes'
-waveforms is 32 dB below the signal.
+The transcripts of the default mode and of exact mode differ for 1 of the 200 single utterances and 3 of the 200
+mixtures (75 against 74 word errors in 4440 words, 183 against 178 in 8880). Exact mode itself gave 74 errors on the
+single utterances in two runs and 75 in a third. The median difference between the two modes' waveforms is 32 dB
+below the signal.
 
 **A given diarization.** `restore()` with the activities that `separate()` used, on the same two sets: given as
-probabilities, 1.69 % and 2.06 %; cut at 0.5, which is what segments or an RTTM file give, 1.71 % and 2.02 %.
+probabilities, 1.69 % and 2.07 %; cut at 0.5, which is what segments or an RTTM file give, 1.71 % and 2.05 %.
 Similarity is 0.985 and 0.980 in both. The waveforms are not the ones of `separate()` (a median of 35 dB below the
-signal with probabilities, 19 to 24 dB with binary activities), but they are as accurate.
+signal with probabilities, 19 to 23 dB with binary activities), but they are as accurate.
 
 Choices made on these measurements:
 
 - **Conditioner in float16, not bfloat16**: the same speed, and waveforms about 16 dB closer to exact mode (32
   against 15 dB). If a float16 pass ever produces a value that is not finite, the call raises instead of returning it.
-- **Decoder**: against the float32 PyTorch decoder, the default decoder is at 41 dB, the TensorRT float16 engine at
-  32 dB, PyTorch in float16 at 38 dB.
-- **Diarizer in float32**: the float16 engine is 3 to 15 ms faster and gave the same activities on all 12 inputs,
-  but its probabilities differ by up to 0.01, and in the streaming pass 0.015 % of the frames changed side of 0.5
-  (the detected channels stayed the same). It is an option, not the default.
+- **Decoder convolutions**: against the float32 PyTorch decoder, on one decode, a waveform is at 45 dB with cuDNN
+  convolutions only, 44 dB with engines in the last two blocks, 38 dB with engines in the last three (the default)
+  and 31 dB with engines in all four. Engines in the first block too would gain under 2 % of the decoder's time and
+  cost those 7 dB. On the 400 items above, in one run, the default's transcripts were those of the cuDNN-only
+  decoder and its waveforms 53 dB from them, and with engines in all four blocks one transcript changed and the
+  waveforms were 33 dB away, as far as the whole default mode is from exact mode. (Between two runs of one
+  configuration a transcript can change too, as the table shows.) The one-engine TensorRT decoder is at 32 dB,
+  PyTorch in float16 at 38 dB.
+- **Diarizer in float16**: 3 ms faster at 3 s and 16 ms at 120 s than the float32 engine. The same activities on
+  all 12 inputs. Its probabilities differ from the public implementation's by up to 0.013 (0.05 in the streaming
+  pass, where 0.015 % of the frames change side of 0.5 and the detected channels stay the same).
+  `diarizer_dtype="float32"` is the option for probabilities closer to the public implementation's.
 - **Padding**: with the conditioner in float32, inputs whose shape is padded to a bucket agree with the public
   implementation as closely as the others (latents at 115 to 123 dB).
 
 ## First calls
 
-- Loading takes about 20 s. The diarizer's TensorRT engine (and the decoder's, if chosen) is built on first use,
-  once per GPU model and TensorRT version, and cached under `~/.cache/mtsidon_fast` (`MTSIDON_FAST_CACHE`).
+- Loading takes 20 to 35 s. The TensorRT engines (the diarizer's, and 21 small ones for the decoder's
+  convolutions) are built on first use, about a minute, once per GPU model and TensorRT version, and cached under
+  `~/.cache/mtsidon_fast` (`MTSIDON_FAST_CACHE`).
 - The first call compiles the layers: about 23 s, then 1 to 3.5 s for each of the next few shapes, until the
   compiled code covers them. After that a new shape bucket costs less than 0.15 s, once.
-- On the 200 utterances above (each a different length) the steady rate was 410 times real time, and 47 with the
-  first calls included. `compile=False` skips the compilation, for 1 to 15 ms more per call.
-- On those 200 single-speaker utterances the TensorRT decoder was faster than the default one (474 against 410
-  times real time), though the default one is faster at every fixed shape from 10 s on. On the two-speaker
-  mixtures the default was faster (483 against 425). The cause was not isolated: a cost of the default decoder for
-  each new input length is the likely one.
+- On the 200 utterances above (each a different length) the steady rate was 449 times real time, and 46 with the
+  first calls included. On the 200 mixtures: 518 and 206. `compile=False` skips the compilation, for 1 to 15 ms
+  more per call.
 
 ## Limits
 
 - The target-speaker mode of MT-Sidon's public inference, which picks a speaker from an enrollment utterance, is
   not here.
-- One input per call: inputs are not batched together.
-- The decoder's fixed cost per call (about 1.6 ms) and its cost for each new input length are what is left on
-  short inputs. Removing them needs fixed decoder shapes, and padding a latent changes the end of the waveform.
+- One input per call: inputs are not batched together. A short input therefore uses a few percent of the GPU (the
+  first table), whatever is done inside the call.
+- The fixed cost of a call (about 7 ms, of which the diarizer 2 ms and a decode 1.5 ms) is what is left on short
+  inputs. Removing the decoder's part needs fixed decoder shapes, and padding a latent changes the end of the
+  waveform.
 - The automatic mode restores at most four speakers per pass, as the public implementation does. `speakers=N` or a
   given diarization restores more (the model was trained on up to four).
-- Everything was measured on one GPU model. The decoder's convolution choices are timed again at each load, so they
-  follow the GPU, but the speed-ups will differ.
+- Everything was measured on one GPU model. The cuDNN choices are timed again at each load, so they follow the
+  GPU. The choice of TensorRT over cuDNN for the decoder's convolutions is not: `decoder_options={"engines": False}`
+  turns it off.
 
 ## Development
 
@@ -214,11 +275,13 @@ uv run pytest                      # tests/test_gpu.py needs a GPU, and MTSIDON_
 
 - `tools/reference_dump.py` runs the public implementation (in its own environment) on the inputs of
   `tools/cases.py` and stores every stage. `tools/parity.py` compares this package with the dumps, stage by stage,
-  and times it.
+  times it and reports the utilization.
 - `tools/quality.py`: the word error rates and similarities above. `tools/smoke.py`: the command line, long
   inputs with a given diarization and the download from the Hub, end to end.
-- `tools/bench_conditioner.py`, `tools/bench_decoder.py`, `tools/probe_decoder.py`: the conditioner by shape, the
-  decoder's backends, and the decoder operation by operation.
+- `tools/bench_conditioner.py`, `tools/bench_decoder.py`, `tools/bench_matmul.py`, `tools/profile_conditioner.py`:
+  the conditioner by shape and by kernel, the decoder's backends, the matrix-product ceiling.
+- `tools/probe_*.py`: the measurements behind the choices above (the decoder operation by operation and as whole
+  decodes, convolutions as engines, the elementwise kernels, the attention's exponential and its backends).
 - `scripts/`: the same as PBS jobs.
 
 ## License
