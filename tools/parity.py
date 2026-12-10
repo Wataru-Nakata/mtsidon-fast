@@ -167,6 +167,16 @@ def main():
         flops = {"conditioner": m.conditioner.flops, "decoder": m.decoder.flops}
         entry["flops"] = flops
         entry["mfu"] = sum(flops.values()) / entry["end_to_end"] / peak
+        runs = []  # the same call nine more times: the median says what a call takes, the best what it can take
+        for _ in range(9):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            work()
+            torch.cuda.synchronize()
+            runs.append(time.perf_counter() - t0)
+        entry["end_to_end_runs"] = sorted(runs)
+        entry["end_to_end_median"] = sorted(runs)[len(runs) // 2]
+        entry["mfu_median"] = sum(flops.values()) / entry["end_to_end_median"] / peak
         entry["stage_mfu"] = {k: flops[k] / entry["stages"][k] / peak for k in flops if entry.get("stages", {}).get(k)}
         m.stages = collections.Counter()  # the stages of one call as the API sees them (synchronized, so slower)
         t0 = time.perf_counter()

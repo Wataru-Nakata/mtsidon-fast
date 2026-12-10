@@ -13,9 +13,12 @@ run() {  # run <name> <extra arguments...>
 }
 run exact --exact
 run fast
+run decoder_cudnn --options '{"decoder_options":{"engines":false}}'
+run decoder_engines_all --options '{"decoder_options":{"engine_blocks":[0,1,2,3]}}'
 run decoder_trt --options '{"decoder_backend":"trt"}'
 run bfloat16 --options '{"dtype":"bfloat16"}'
-run diarizer_float16 --options '{"diarizer_dtype":"float16"}'
-$PY tools/quality.py --out "$OUT" --scratch "$scratch" --summarize exact fast decoder_trt bfloat16 diarizer_float16
+run diarizer_float32 --options '{"diarizer_dtype":"float32"}'
+$PY tools/quality.py --out "$OUT" --scratch "$scratch" --summarize exact fast decoder_cudnn decoder_engines_all \
+    decoder_trt bfloat16 diarizer_float32
 rm -rf "$scratch"
 echo "$(date -Is) QUALITY SCRIPT DONE"

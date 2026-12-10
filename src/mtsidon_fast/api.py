@@ -111,9 +111,10 @@ class MTSidon:
         .nemo file, its directory or repo id; it is loaded when separate() or diarize() first needs it.
 
         dtype: the precision of the conditioner pass ("float16" by default, "bfloat16", or "float32").
-        decoder_backend "fused" (half-precision convolutions with a fused Triton kernel per Snake activation; the
-        default), "trt" (a TensorRT engine, float16 by default, built on first use) or "torch" (float32 by
-        default). diarizer_backend "trt" or "torch", diarizer_dtype "float16" (default) or "float32".
+        decoder_backend "fused" (half-precision convolutions, most of them as one-layer TensorRT engines built on
+        first use, with a fused Triton kernel per Snake activation; the default), "trt" (one TensorRT engine of the
+        whole decoder, float16 by default) or "torch" (float32 by default). decoder_options: further arguments
+        of mtsidon_fast.decoder.WaveDecoder, e.g. {"engines": False} for cuDNN convolutions only. diarizer_backend "trt" or "torch", diarizer_dtype "float16" (default) or "float32".
         graphs: replay the conditioner pass from CUDA graphs. compile: torch.compile each w2v-BERT layer.
         fast_kernels: the w2v-bert-fast attention and convolution kernels. With dtype="float32",
         decoder_backend="torch", diarizer_backend="torch", graphs=False, compile=False, fast_kernels=False the
