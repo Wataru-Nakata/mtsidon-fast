@@ -5,10 +5,11 @@ with a polynomial exp2, and with no exponential at all (wrong values: the bound 
 """
 
 import argparse
+import importlib.util
 import inspect
 import json
+import sys
 import time
-import types
 from pathlib import Path
 
 import torch
@@ -31,16 +32,22 @@ def _exp2(x):
 '''
 
 
-def variant(source: str, tag: str, definition: str | None):
-    """The kernel module from its source, its custom operators under another name, with exp2 replaced."""
-    module = types.ModuleType(f"probe_attention_{tag}")
+def variant(source: str, tag: str, definition: str | None, directory: Path):
+    """The kernel module from its source (written to a file: the kernel compiler reads functions' sources), its
+    custom operators under another name, with exp2 replaced."""
     if definition is not None:
         marker = "LOG2E = 1.4426950408889634\n"
         assert source.count(marker) == 1 and "tl.math.exp2(" in source
         source = source.replace("tl.math.exp2(", "_exp2(").replace(marker, marker + definition)
     assert '"w2vbert_fast::' in source
     source = source.replace('"w2vbert_fast::', f'"probe_attention_{tag}::')
-    exec(compile(source, f"probe_attention_{tag}.py", "exec"), module.__dict__)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"probe_attention_{tag}.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[path.stem] = module
+    spec.loader.exec_module(module)
     return module
 
 
@@ -65,8 +72,10 @@ def main() -> None:
     import w2vbert_fast.triton_attention as original
 
     source = inspect.getsource(original)
-    modules = {"library exp2": variant(source, "base", None), "polynomial exp2": variant(source, "fast", FAST),
-               "no exponential": variant(source, "none", NONE)}
+    kernels = args.out / "kernels"
+    modules = {"library exp2": variant(source, "base", None, kernels),
+               "polynomial exp2": variant(source, "fast", FAST, kernels),
+               "no exponential": variant(source, "none", NONE, kernels)}
     heads, dim, left, right = 16, 64, 64, 8
     report = {"gpu": torch.cuda.get_device_name(), "shapes": {}}
     for shape in args.shapes.split(","):
