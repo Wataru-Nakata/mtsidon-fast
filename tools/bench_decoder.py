@@ -59,12 +59,36 @@ def main():
     backends["torch float32"] = lambda z: module(z).float()
     half = copy.deepcopy(module).half()
     backends["torch float16"] = lambda z: half(z.half()).float()
-    torch.backends.cudnn.benchmark = True
-    engines = {name: WaveDecoder(module, backend="trt", dtype=dtype, snake_float32=wide, cache=cache_dir(), tag=tag)
-               for name, dtype, wide in (("float16", "float16", False), ("float16, snake float32", "float16", True),
-                                         ("float32", "float32", False))}  # TensorRT has no bfloat16 deconvolution
+    engines = {name: WaveDecoder(module, backend="trt", dtype=dtype, fold=fold, cache=cache_dir(), tag=tag)
+               for name, dtype, fold in (("float16", "float16", False), ("float16 folded", "float16", True),
+                                         ("float32 folded", "float32", True))}
     for name, wd in engines.items():
         backends[f"tensorrt {name}"] = wd._decode
+    fused = WaveDecoder(module, backend="fused", dtype="float16")
+    fused32 = WaveDecoder(module, backend="fused", dtype="float32")
+
+    def with_benchmark(fn, flag):
+        def run(z):
+            torch.backends.cudnn.benchmark = flag
+            try:
+                return fn(z)
+            finally:
+                torch.backends.cudnn.benchmark = False
+        return run
+
+    backends["fused float16"] = with_benchmark(fused._decode, False)
+    backends["fused float16, cudnn benchmark"] = with_benchmark(fused._decode, True)
+    backends["fused float32"] = with_benchmark(fused32._decode, False)
+    # the first call at a shape not seen before (cuDNN's algorithm choice, allocations)
+    with torch.no_grad():
+        for name in ("fused float16", "fused float16, cudnn benchmark", "tensorrt float16 folded"):
+            z = torch.randn(1, module.model[0].in_channels, 333 if "benchmark" in name else 334, device="cuda")
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            backends[name](z)
+            torch.cuda.synchronize()
+            report.setdefault("first_call_seconds", {})[name] = time.perf_counter() - t0
+    print("first call at a new shape (s):", json.dumps(report["first_call_seconds"]))
     # a real latent, for the precision of each backend against float32 PyTorch
     real = None
     if args.refs and (Path(args.refs) / "ami30.pt").exists():
@@ -87,7 +111,7 @@ def main():
                 report["seconds"].setdefault(name, {})[f"{rows}x{frames}"] = seconds
             print(f"{rows}x{frames}: " + "  ".join(f"{n} {s[f'{rows}x{frames}'] * 1e3:.2f} ms"
                                                   for n, s in report["seconds"].items()))
-    # per-layer times of the float16 engine at 4 x 766
+    # per-layer times of the engines at 4 x 766, in the order they run
     import tensorrt as trt
 
     class Profiler(trt.IProfiler):
@@ -98,30 +122,30 @@ def main():
         def report_layer_time(self, name, ms):
             self.times[name] = self.times.get(name, 0.0) + ms
 
-    wd = engines["float16"]
-    ctx = wd.engine.context()
-    profiler = Profiler()
     z = torch.randn(4, module.model[0].in_channels, 766, device="cuda")
-    wd._decode(z)
-    ctx.profiler = profiler
-    runs = 5
-    for _ in range(runs):
+    for engine_name in ("float16", "float16 folded"):
+        wd = engines[engine_name]
+        ctx = wd.engine.context()
+        profiler = Profiler()
         wd._decode(z)
-        torch.cuda.synchronize()
-    layers = sorted(((ms / runs, name) for name, ms in profiler.times.items()), reverse=True)
-    total = sum(ms for ms, _ in layers)
-    report["layers_ms_4x766"] = [(round(ms, 3), name[:160]) for ms, name in layers[:40]]
-    report["layers_total_ms"] = total
-    kinds = {}
-    for ms, name in layers:
-        low = name.lower()
-        kind = "deconvolution" if "convtranspose" in low or "deconv" in low else "convolution" if "conv" in low else \
-            "pointwise" if any(w in low for w in ("sin", "mul", "add", "pow", "recip", "div", "pwn")) else "other"
-        kinds[kind] = kinds.get(kind, 0.0) + ms
-    report["layer_kinds_ms"] = kinds
-    print(f"engine layers at 4x766: {total:.2f} ms in {len(layers)} layers; by kind {json.dumps(kinds)}")
-    for ms, name in layers[:25]:
-        print(f"  {ms:7.3f} ms  {name[:150]}")
+        ctx.profiler = profiler
+        runs = 5
+        for _ in range(runs):
+            wd._decode(z)
+            torch.cuda.synchronize()
+        layers = [(ms / runs, name) for name, ms in profiler.times.items()]
+        total = sum(ms for ms, _ in layers)
+        kinds = {}
+        for ms, name in layers:
+            low = name.lower()
+            kind = "convolution" if "conv" in low else "pointwise" if any(
+                w in low for w in ("sin", "mul", "add", "pow", "recip", "div", "pwn", "alpha", "tanh")) else "other"
+            kinds[kind] = kinds.get(kind, 0.0) + ms
+        report.setdefault("layers", {})[engine_name] = {"total_ms": total, "kinds_ms": kinds,
+                                                        "in_order": [(round(ms, 3), name[:200]) for ms, name in layers]}
+        print(f"engine {engine_name!r} at 4x766: {total:.2f} ms in {len(layers)} layers; by kind {json.dumps(kinds)}")
+        for ms, name in layers[-28:]:
+            print(f"  {ms:7.3f} ms  {name[:150]}")
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "decoder.json").write_text(json.dumps(report, indent=1))
     print("DECODER BENCH DONE")

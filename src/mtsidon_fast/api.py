@@ -84,15 +84,14 @@ class MTSidon:
     @classmethod
     def from_pretrained(cls, path_or_repo: str | os.PathLike = DEFAULT_REPO, *,
                         diarizer: str | os.PathLike = DIARIZER_REPO, device: str = "cuda",
-                        dtype: str = "bfloat16", decoder_backend: str = "trt", decoder_dtype: str | None = None,
-                        decoder_snake_float32: bool = False,
+                        dtype: str = "float16", decoder_backend: str = "trt", decoder_dtype: str | None = None,
                         diarizer_backend: str = "trt", diarizer_dtype: str = "float32", graphs: bool = True,
                         compile: bool = True, fast_kernels: bool = True, revision: str | None = None,
                         rebuild: bool = False, output_device: str = "cpu") -> MTSidon:
         """path_or_repo: an MT-Sidon release directory or Hugging Face repo id. diarizer: the Nemotron-3-Diarization
         .nemo file, its directory or repo id; it is loaded when separate() or diarize() first needs it.
 
-        dtype: the precision of the conditioner pass ("bfloat16" by default, "float16", or "float32").
+        dtype: the precision of the conditioner pass ("float16" by default, "bfloat16", or "float32").
         decoder_backend "trt" (a TensorRT engine, float16 by default, built on first use) or "torch" (float32 by
         default). diarizer_backend "trt" or "torch", diarizer_dtype "float32" (default) or "float16".
         graphs: replay the conditioner pass from CUDA graphs. compile: torch.compile each w2v-BERT layer.
@@ -115,8 +114,7 @@ class MTSidon:
         decoder_state = fold_weight_norm(read_state(directory, "vae.decoder."))
         module = Decoder(int(vae["latent_dim"]), int(vae["decoder_channels"]), vae.get("decoder_rates", (8, 5, 4, 3)))
         module.load_state_dict(decoder_state, strict=True)
-        decoder = WaveDecoder(module.to(device), backend=decoder_backend, dtype=decoder_dtype,
-                              snake_float32=decoder_snake_float32, cache=cache_dir(),
+        decoder = WaveDecoder(module.to(device), backend=decoder_backend, dtype=decoder_dtype, cache=cache_dir(),
                               tag=f"decoder-{digest(decoder_state)}", rebuild=rebuild)
         options = {"path": diarizer, "backend": diarizer_backend, "dtype": diarizer_dtype, "device": device,
                    "cache": cache_dir(), "rebuild": rebuild}

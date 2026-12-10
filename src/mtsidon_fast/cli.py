@@ -27,7 +27,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--diarizer", default="nvidia/Nemotron-3-Diarization", help=".nemo file, directory or repo")
     parser.add_argument("--exact", action="store_true",
                         help="float32 PyTorch throughout: the computation of MT-Sidon's public implementation")
-    parser.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float16", "float32"),
+    parser.add_argument("--dtype", default="float16", choices=("float16", "bfloat16", "float32"),
                         help="precision of the conditioner pass")
     parser.add_argument("--subtype", default="PCM_16", help="soundfile subtype of the outputs")
     args = parser.parse_args(argv)

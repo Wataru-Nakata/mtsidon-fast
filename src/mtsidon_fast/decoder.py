@@ -6,7 +6,8 @@ joined: every sample is the one a single decode of the whole latent gives (to ro
 Pieces of equal length are decoded together, `max_rows` at a time.
 
 backend "trt": a TensorRT engine (float16 by default) with dynamic batch and length, built on first use and
-cached under checkpoint.cache_dir(). backend "torch": the PyTorch modules, in `dtype`.
+cached under checkpoint.cache_dir(). backend "fused": PyTorch convolutions with a fused Triton kernel per Snake
+activation (mtsidon_fast.fused; float16 by default). backend "torch": the PyTorch modules, in `dtype`.
 """
 
 from __future__ import annotations
@@ -20,16 +21,16 @@ import torch
 from torch import Tensor, nn
 
 from .audio import HOP
-from .modules import Decoder, with_precision
+from .modules import Decoder, fold_snakes
 
-EXPORT_VERSION = 2  # bump whenever the exported graph changes
+EXPORT_VERSION = 3  # bump whenever the exported graph changes
 DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
 
 
 @dataclass(frozen=True)
 class BuildOptions:
     dtype: str = "float16"
-    snake_float32: bool = False  # the Snake activations in float32 inside a half-precision engine
+    fold: bool = True  # the Snake activations' constants folded into the convolutions (modules.fold_snakes)
     max_rows: int = 8
     max_frames: int = 782  # the longest piece: chunk + 2 * context
     opt_rows: int = 4
@@ -46,8 +47,10 @@ class _Graph(nn.Module):
 
 
 def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
+    import copy
+
     dtype = DTYPES[options.dtype]
-    graph = _Graph(with_precision(decoder, dtype, options.snake_float32), dtype).eval()
+    graph = _Graph((fold_snakes(decoder) if options.fold else copy.deepcopy(decoder)).to(dtype), dtype).eval()
     device = next(decoder.parameters()).device
     latent = decoder.model[0].in_channels
     rows = torch.export.Dim("rows", min=1, max=max(2, options.max_rows))
@@ -60,9 +63,9 @@ def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
 
 
 class WaveDecoder:
-    def __init__(self, decoder: Decoder, *, backend: str = "trt", dtype: str | None = None,
-                 snake_float32: bool = False, chunk: int = 750, context: int = 16, max_rows: int = 8,
-                 cache: Path | None = None, tag: str = "decoder", rebuild: bool = False):
+    def __init__(self, decoder: Decoder, *, backend: str = "trt", dtype: str | None = None, fold: bool = True,
+                 chunk: int = 750, context: int = 16, max_rows: int = 8, cache: Path | None = None,
+                 tag: str = "decoder", rebuild: bool = False):
         if context < decoder.receptive:
             raise ValueError(f"context must be at least the decoder's receptive field ({decoder.receptive} frames)")
         self.decoder = decoder.eval().requires_grad_(False)
@@ -73,8 +76,8 @@ class WaveDecoder:
             from . import trt
 
             dtype = dtype or "float16"
-            self.options = BuildOptions(dtype=dtype, snake_float32=snake_float32 and dtype != "float32",
-                                        max_rows=max_rows, max_frames=chunk + 2 * context, opt_rows=min(4, max_rows))
+            self.options = BuildOptions(dtype=dtype, fold=fold, max_rows=max_rows, max_frames=chunk + 2 * context,
+                                        opt_rows=min(4, max_rows))
             directory = Path(cache) / tag / trt.engine_tag(EXPORT_VERSION, self.options)
             o = self.options
             profiles = [{"z": ((1, self.latent, 1), (o.opt_rows, self.latent, o.max_frames),
@@ -82,16 +85,22 @@ class WaveDecoder:
             path = trt.ensure(directory, o, lambda p: export_onnx(self.decoder, p, o), profiles, o.opt_level,
                               rebuild, "decoder")
             self.engine = trt.Engine(path)
+        elif backend == "fused":
+            from .fused import FusedDecoder
+
+            self.dtype = DTYPES[dtype or "float16"]
+            self.module = FusedDecoder(self.decoder, self.dtype)
         elif backend == "torch":
+            import copy
+
             self.dtype = DTYPES[dtype or "float32"]
-            self.module = self.decoder if self.dtype == torch.float32 else \
-                with_precision(self.decoder, self.dtype, snake_float32)
+            self.module = self.decoder if self.dtype == torch.float32 else copy.deepcopy(self.decoder).to(self.dtype)
         else:
-            raise ValueError(f"backend must be 'trt' or 'torch', not {backend!r}")
+            raise ValueError(f"backend must be 'trt', 'fused' or 'torch', not {backend!r}")
 
     def _decode(self, z: Tensor) -> Tensor:
         """[rows, D, frames] -> [rows, samples_of(frames)] float32."""
-        if self.backend == "torch":
+        if self.backend != "trt":
             return self.module(z.to(self.dtype))[:, 0].float()
         z = z.contiguous()
         out = torch.empty(z.size(0), 1, self.decoder.samples_of(z.size(2)), device=z.device, dtype=torch.float32)

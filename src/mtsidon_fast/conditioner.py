@@ -29,7 +29,7 @@ class Conditioner:
     `long_rows` for longer ones (the attention's memory grows with rows * frames^2)."""
 
     def __init__(self, model: nn.Module, kernels: nn.Module, readout: nn.Module, mean: Tensor, var: Tensor, *,
-                 dtype: torch.dtype = torch.bfloat16, device: torch.device | str = "cuda", graphs: bool = True,
+                 dtype: torch.dtype = torch.float16, device: torch.device | str = "cuda", graphs: bool = True,
                  compile: bool = True, fast_kernels: bool = True, frame_step: int = 25,
                  row_buckets=(1, 2, 4, 8), long_frames: int = 1500, long_rows: int = 4, max_graphs: int = 24):
         self.device = torch.device(device)

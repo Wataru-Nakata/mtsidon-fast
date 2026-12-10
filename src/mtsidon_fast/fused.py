@@ -1,0 +1,125 @@
+"""The waveform decoder with PyTorch convolutions and one fused Triton kernel per Snake activation.
+
+A Snake, x + sin(alpha x)^2 / alpha, is five elementwise operations: at the decoder's high sample rates each of
+them is a pass over hundreds of megabytes, and together they cost more than twice the convolutions. The kernel
+here reads each element once and writes it once, computes in float32 whatever the storage precision, and works
+in place where the input is not needed again. The convolutions run in cuDNN on channels-last tensors
+[B, C, 1, T], whose memory is [B T, C]: the layout the kernel indexes.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+from torch import Tensor, nn
+
+from .modules import Decoder
+
+_CONFIGS = [triton.Config({"BLOCK_R": r, "BLOCK_C": c}, num_warps=w)
+            for r, c, w in ((16, 32, 2), (32, 32, 4), (64, 32, 4), (128, 32, 8), (32, 64, 4), (64, 64, 8))]
+
+
+@triton.autotune(configs=_CONFIGS, key=["C"])
+@triton.jit
+def _snake(X, Y, A, R, ROWS, C: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
+    offs_r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    offs_c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_ok = offs_c < C
+    mask = (offs_r < ROWS)[:, None] & c_ok[None, :]
+    index = offs_r[:, None] * C + offs_c[None, :]
+    x = tl.load(X + index, mask=mask, other=0.0).to(tl.float32)
+    a = tl.load(A + offs_c, mask=c_ok, other=1.0)
+    r = tl.load(R + offs_c, mask=c_ok, other=0.0)
+    s = tl.sin(x * a[None, :])
+    tl.store(Y + index, (x + r[None, :] * s * s).to(Y.dtype.element_ty), mask=mask)
+
+
+def snake(x: Tensor, alpha: Tensor, recip: Tensor, out: Tensor | None = None) -> Tensor:
+    """x + recip sin(alpha x)^2 on a channels-last [B, C, 1, T] tensor; alpha, recip: float32 [C]. Written into
+    `out` (same shape and layout) when given, else in place. Returns the result."""
+    if not x.is_contiguous(memory_format=torch.channels_last):
+        x = x.contiguous(memory_format=torch.channels_last)
+    y = x if out is None else out
+    channels = x.size(1)
+    rows = x.numel() // channels
+    if x.numel() >= 2**31:
+        raise ValueError("too many elements for one call; decode fewer rows at a time")
+    grid = lambda meta: (triton.cdiv(rows, meta["BLOCK_R"]), triton.cdiv(channels, meta["BLOCK_C"]))  # noqa: E731
+    _snake[grid](x, y, alpha, recip, rows, C=channels)
+    return y
+
+
+def _conv2d(conv: nn.Module, dtype: torch.dtype) -> nn.Module:
+    """A Conv1d or ConvTranspose1d -> the same convolution on [B, C, 1, T], channels last, in `dtype`."""
+    kind = nn.ConvTranspose2d if isinstance(conv, nn.ConvTranspose1d) else nn.Conv2d
+    out = kind(conv.in_channels, conv.out_channels, (1, conv.kernel_size[0]), stride=(1, conv.stride[0]),
+               padding=(0, conv.padding[0]), dilation=(1, conv.dilation[0]))
+    out.weight.data = conv.weight.data.unsqueeze(2).clone()
+    out.bias.data = conv.bias.data.clone()
+    return out.to(conv.weight.device, dtype).to(memory_format=torch.channels_last).requires_grad_(False)
+
+
+class FusedDecoder(nn.Module):
+    """decoder(z [B, D, T]) -> [B, 1, samples_of(T)] in `dtype`: mtsidon_fast.modules.Decoder's function."""
+
+    def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16):
+        super().__init__()
+        self.dtype = dtype
+        layers = list(decoder.model)
+        self.first = _conv2d(layers[0], dtype)
+        self.ups, self.convs, self.mixes = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
+        self._tables: list[Tensor] = []
+        self.plan = []  # per block: (table of its Snake, [(table, table) per residual unit])
+        for block in layers[1:-3]:
+            first, up, *units = block.block
+            self.ups.append(_conv2d(up, dtype))
+            tables = []
+            for unit in units:
+                a, conv, b, mix = unit.block
+                self.convs.append(_conv2d(conv, dtype))
+                self.mixes.append(_conv2d(mix, dtype))
+                tables.append((self._table(a), self._table(b)))
+            self.plan.append((self._table(first), tables))
+        self.final = self._table(layers[-3])
+        self.last = _conv2d(layers[-2], dtype)
+        self._tune()
+
+    def _table(self, module: nn.Module) -> int:
+        alpha = module.alpha.data.flatten().float().contiguous()
+        self._tables += [alpha, (alpha + 1e-9).reciprocal().contiguous()]
+        return len(self._tables) - 2
+
+    def _apply(self, fn, *args, **kwargs):
+        self._tables = [fn(t) for t in self._tables]
+        return super()._apply(fn, *args, **kwargs)
+
+    def _snake(self, x: Tensor, table: int, out: Tensor | None = None) -> Tensor:
+        return snake(x, self._tables[table], self._tables[table + 1], out)
+
+    def _tune(self) -> None:
+        """The kernel picks its block sizes the first time it sees a channel count, by timing every candidate
+        on that call: make that call here, out of place, on data of a realistic size."""
+        seen = set()
+        for i in range(0, len(self._tables), 2):
+            alpha = self._tables[i]
+            if alpha.numel() in seen or not alpha.is_cuda:
+                continue
+            seen.add(alpha.numel())
+            x = torch.randn(1, alpha.numel(), 1, max(1, 2**23 // alpha.numel()), device=alpha.device,
+                            dtype=self.dtype).contiguous(memory_format=torch.channels_last)
+            snake(x, alpha, self._tables[i + 1], torch.empty_like(x))
+
+    @torch.no_grad()
+    def forward(self, z: Tensor) -> Tensor:
+        x = z.to(self.dtype).unsqueeze(2).contiguous(memory_format=torch.channels_last)
+        x = self.first(x)
+        unit = 0
+        for up, (table, units) in zip(self.ups, self.plan):
+            x = up(self._snake(x, table))
+            for first, second in units:
+                y = self.convs[unit](self._snake(x, first, torch.empty_like(x)))  # x is needed for the sum
+                y = self.mixes[unit](self._snake(y, second))
+                x = y.add_(x)
+                unit += 1
+        return torch.tanh_(self.last(self._snake(x, self.final))).squeeze(2)
