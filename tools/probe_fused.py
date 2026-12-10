@@ -68,7 +68,7 @@ def main() -> None:
                 t0 = time.time()
                 options = dict(options)
                 if options.pop("engines", False):
-                    options.update(engines=(8, 782), cache=cache)
+                    options.update(engines=(8, 3032), cache=cache)
                 decoders[name] = F.FusedDecoder(module, torch.float16, **options)
                 print(f"built {name} in {time.time() - t0:.1f} s", flush=True)
             except Exception as error:  # noqa: BLE001 - a build failure is a result too
@@ -89,16 +89,22 @@ def main() -> None:
             report["decodes"][shape] = entry
             print(f"{shape}:", json.dumps(entry), flush=True)
             del z, reference
-        # the library's sine in the kernels, for the two ends of the range
-        F.FAST_SIN = False
-        z = torch.randn(4, module.model[0].in_channels, 766, device="cuda")
-        reference = module(z)
-        for name in ("cudnn", "engines"):
-            if name in decoders:
-                ms = timed(lambda: decoders[name](z), 5)
-                report["sine"][name] = {"library_ms": ms, "library_snr_db": snr(decoders[name](z).float(), reference),
-                                        "polynomial_ms": report["decodes"].get("4x766", {}).get(name, {}).get("ms")}
-        F.FAST_SIN = True
+        # the polynomial and the library's sine in the kernels, in turn (three rounds), on two shapes
+        for shape in ("4x782", "1x3032"):
+            rows, frames = (int(v) for v in shape.split("x"))
+            z = torch.randn(rows, module.model[0].in_channels, frames, device="cuda")
+            reference = module(z)
+            for name in ("cudnn", "engines in blocks 1-3"):
+                if name not in decoders:
+                    continue
+                rounds = {"polynomial_ms": [], "library_ms": []}
+                for _ in range(3):
+                    for key, fast in (("polynomial_ms", True), ("library_ms", False)):
+                        F.FAST_SIN = fast
+                        rounds[key].append(timed(lambda: decoders[name](z), 5))
+                        rounds[key.replace("_ms", "_snr_db")] = snr(decoders[name](z).float(), reference)
+                F.FAST_SIN = True
+                report["sine"][f"{name}, {shape}"] = rounds
         print("sine:", json.dumps(report["sine"]), flush=True)
     (args.out / "probe_fused.json").write_text(json.dumps(report, indent=1))
     print("PROBE DONE")

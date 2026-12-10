@@ -60,6 +60,22 @@ def test_fused_decoder(frames):
     assert (half - reference).abs().max() < 5e-2
 
 
+def test_fused_decoder_with_engines():
+    from mtsidon_fast.fused import FusedDecoder
+    from mtsidon_fast.trtconv import TrtConv
+
+    decoder = _decoder()
+    module = FusedDecoder(decoder, torch.float16, engines=(2, 64), engine_blocks=(1,))  # the second of two blocks
+    assert not isinstance(module.ups[0], TrtConv) and isinstance(module.ups[1], TrtConv)
+    assert sum(isinstance(conv, TrtConv) for conv in module.convs) == 3
+    for rows, frames in ((2, 37), (1, 64), (3, 37), (1, 100)):  # the last two are outside the engines' profile
+        z = torch.randn(rows, 8, frames, device="cuda")
+        reference = decoder(z)
+        out = module(z).float()
+        assert out.shape == reference.shape
+        assert (out - reference).abs().max() < 5e-2
+
+
 MODEL = os.environ.get("MTSIDON_FAST_MODEL")
 
 

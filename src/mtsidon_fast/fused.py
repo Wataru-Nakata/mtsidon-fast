@@ -199,7 +199,7 @@ class FusedDecoder(nn.Module):
     `engine_blocks` (all by default) as TensorRT engines (mtsidon_fast.trtconv; half precision on a GPU only).
     They are built here, or read from the directory `cache` when it has them. TensorRT's half-precision
     convolutions are faster than cuDNN's but accumulate in half precision: the wider the layer, the more it costs
-    in accuracy (`engine_blocks` of mtsidon_fast.decoder.WaveDecoder has the numbers)."""
+    in accuracy (mtsidon_fast.decoder.WaveDecoder has the numbers)."""
 
     def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16, calibrate: int = 782,
                  engines: tuple[int, int] | None = None, engine_blocks: tuple[int, ...] | None = None, cache=None):

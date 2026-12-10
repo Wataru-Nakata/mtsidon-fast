@@ -65,17 +65,32 @@ def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
 
 class WaveDecoder:
     def __init__(self, decoder: Decoder, *, backend: str = "fused", dtype: str | None = None,
-                 chunk: int = 750, context: int = 16, max_rows: int = 8, budget: int = 3200,
+                 chunk: int | None = None, context: int = 16, max_rows: int = 8, budget: int = 3200,
                  cache: Path | None = None, tag: str = "decoder", rebuild: bool = False,
-                 engines: bool = False, engine_blocks: tuple[int, ...] | None = None):
+                 engines: bool = True, engine_blocks: tuple[int, ...] | None = None):
+        """backend "fused" (mtsidon_fast.fused; float16 by default), "trt" (one TensorRT engine of the whole
+        decoder) or "torch". Long latents are decoded in pieces of `chunk` frames (3,000 for "fused", else 750)
+        with `context` frames around each, at most `budget` frames and `max_rows` rows at a time.
+
+        engines ("fused" in float16): the convolutions of the blocks `engine_blocks` as one-layer TensorRT
+        engines, built on first use and kept under `cache`. They are faster than cuDNN's (120 s, 4 speakers: the
+        decoder in 113 instead of 151 ms) but accumulate in half precision, which costs the more the wider the
+        layer. Against the float32 decoder a waveform is at 45 dB with cuDNN, 44 dB with engines in blocks 2-3,
+        38 dB in blocks 1-3 and 31 dB in all four. By default the first block (the widest: 20 dB for 2 % of the
+        decoder's time) keeps cuDNN and the others use engines: on 200 utterances and 200 two-speaker mixtures
+        the transcripts were the same as with cuDNN, and the waveforms 53 dB from them (33 dB with all four,
+        where one transcript of 400 changed)."""
+        if chunk is None:
+            chunk = 3000 if backend == "fused" else 750
+        if engine_blocks is None:
+            engine_blocks = tuple(range(1, len(decoder.model) - 4))
         if context < decoder.receptive:
             raise ValueError(f"context must be at least the decoder's receptive field ({decoder.receptive} frames)")
         self.decoder = decoder.eval().requires_grad_(False)
         self.device = next(decoder.parameters()).device
         self.backend, self.chunk, self.context, self.max_rows = backend, chunk, context, max_rows
-        # The most frames decoded at once, over all rows. Per frame, about 3,000 frames at a time is the fastest
-        # (4 x 766: 5.1 us, 8 x 782 or 2 x 3,032: 5.4 to 5.6 us), so longer pieces would give back what they save
-        # in repeated context.
+        # The most frames decoded at once, over all rows: the time per frame does not improve beyond about 3,000
+        # (1 x 3,064: 4.26 us, 2 x 3,064: 4.28, 4 x 782: 4.43, 8 x 766: 4.35), and the memory grows with it.
         self.budget = max(budget, chunk + 2 * context)
         self.latent = decoder.model[0].in_channels
         self.per_frame = decoder_per_frame(decoder)  # multiply-adds per latent frame (flops.py)
