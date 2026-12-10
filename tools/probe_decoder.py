@@ -19,7 +19,6 @@ import torch
 
 def timed(fn, repeat: int = 5) -> float:
     fn()
-    fn()
     best = float("inf")
     for _ in range(repeat):
         torch.cuda.synchronize()
@@ -47,8 +46,16 @@ def main():
     module = Decoder(int(vae["latent_dim"]), int(vae["decoder_channels"]), vae.get("decoder_rates", (8, 5, 4, 3)))
     module.load_state_dict(fold_weight_norm(read_state(directory, "vae.decoder.")))
     module = module.cuda().eval().requires_grad_(False)
-    decoder = F.FusedDecoder(module, torch.float16)
     z = torch.randn(args.rows, module.model[0].in_channels, args.frames, device="cuda")
+    reference = module(z)
+    for phased in ((3, 9), (9,)):
+        candidate = F.FusedDecoder(module, torch.float16, phased=phased)
+        error = float((candidate(z).float() - reference).abs().max())
+        print(f"phased {phased}: whole decode {timed(lambda: candidate(z)):.2f} ms, max error {error:.4f}", flush=True)
+        for rows, frames in ((1, 150), (1, 500), (1, 782), (8, 782)):
+            small = torch.randn(rows, module.model[0].in_channels, frames, device="cuda")
+            print(f"   {rows}x{frames}: {timed(lambda: candidate(small)):.2f} ms", flush=True)
+    decoder = F.FusedDecoder(module, torch.float16, phased=(), wide_last=False)
 
     # record every convolution's and Snake's input during one decode
     records = []
@@ -70,8 +77,8 @@ def main():
     F.snake = original
     for hook in hooks:
         hook.remove()
-    whole = timed(lambda: decoder(z))
-    print(f"whole decode {args.rows}x{args.frames}: {whole:.1f} ms", flush=True)
+    whole = timed(lambda: decoder(z), repeat=2)
+    print(f"whole decode {args.rows}x{args.frames}, nothing phased: {whole:.1f} ms", flush=True)
 
     report = {"whole_ms": whole, "ops": []}
     totals = {}
@@ -95,6 +102,14 @@ def main():
                     torch.backends.cudnn.benchmark = False
             entry["conv"] = f"{type(what).__name__} {what.in_channels}->{what.out_channels} k{what.kernel_size[1]} " \
                             f"s{what.stride[1]} d{what.dilation[1]}"
+            half = x.half().contiguous(memory_format=torch.channels_last)
+            if what.dilation[1] > 1:
+                phased = F.Phased(copy.deepcopy(what).half())
+                entry["phased_16_ms"] = timed(lambda: phased(half))
+                entry["phased_error"] = float((phased(half).float() - copy.deepcopy(what).float()(x.float())).abs().max())
+            if name == "last":
+                wide = F._Last(copy.deepcopy(what).half())
+                entry["wide_16_ms"] = timed(lambda: wide(half))
         for key, value in entry.items():
             if key.endswith("_ms"):
                 totals[key] = totals.get(key, 0.0) + value

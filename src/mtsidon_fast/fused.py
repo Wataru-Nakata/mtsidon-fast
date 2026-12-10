@@ -60,12 +60,65 @@ def _conv2d(conv: nn.Module, dtype: torch.dtype) -> nn.Module:
     return out.to(conv.weight.device, dtype).to(memory_format=torch.channels_last).requires_grad_(False)
 
 
-class FusedDecoder(nn.Module):
-    """decoder(z [B, D, T]) -> [B, 1, samples_of(T)] in `dtype`: mtsidon_fast.modules.Decoder's function."""
+class Phased(nn.Module):
+    """A convolution along time with dilation d, computed as an undilated one over [B, C, T / d, d].
 
-    def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16):
+    In channels-last memory [B, T, C] is also [B, T / d, d, C]: sample t = d m + p is row m, column p, and a tap
+    d samples away is the next row of the same column. So the dilated convolution is a (k, 1) convolution on a
+    view, with no copy when d divides T (otherwise T is padded with zeros, which is the convolution's own
+    padding, and cut back). cuDNN's half-precision dilated convolutions are, for some shapes, hundreds of times
+    slower than its undilated ones."""
+
+    def __init__(self, conv: nn.Conv2d):
+        super().__init__()
+        self.dilation = conv.dilation[1]
+        self.conv = nn.Conv2d(conv.in_channels, conv.out_channels, (conv.kernel_size[1], 1),
+                              padding=(conv.padding[1] // self.dilation, 0))
+        self.conv.weight.data = conv.weight.data.transpose(2, 3).clone()
+        self.conv.bias.data = conv.bias.data.clone()
+        self.conv = self.conv.to(conv.weight.device, conv.weight.dtype).to(memory_format=torch.channels_last)
+        self.conv.requires_grad_(False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        rows, channels, _, length = x.shape
+        d = self.dilation
+        pad = -length % d
+        if pad:
+            x = torch.nn.functional.pad(x, (0, pad))
+        x = x.contiguous(memory_format=torch.channels_last)
+        y = self.conv(x.permute(0, 2, 3, 1).reshape(rows, (length + pad) // d, d, channels).permute(0, 3, 1, 2))
+        y = y.permute(0, 2, 3, 1).reshape(rows, 1, length + pad, -1).permute(0, 3, 1, 2)
+        return y[..., :length].contiguous(memory_format=torch.channels_last) if pad else y
+
+
+class _Last(nn.Module):
+    """The last convolution (one output channel) with its output padded to eight channels: cuDNN's fast
+    half-precision path needs it."""
+
+    def __init__(self, conv: nn.Conv2d, width: int = 8):
+        super().__init__()
+        self.conv = nn.Conv2d(conv.in_channels, width, conv.kernel_size, padding=conv.padding)
+        self.conv.weight.data.zero_()
+        self.conv.bias.data.zero_()
+        self.conv.weight.data[:conv.out_channels] = conv.weight.data
+        self.conv.bias.data[:conv.out_channels] = conv.bias.data
+        self.conv = self.conv.to(conv.weight.device, conv.weight.dtype).to(memory_format=torch.channels_last)
+        self.conv.requires_grad_(False)
+        self.outputs = conv.out_channels
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.conv(x)[:, :self.outputs]
+
+
+class FusedDecoder(nn.Module):
+    """decoder(z [B, D, T]) -> [B, 1, samples_of(T)] in `dtype`: mtsidon_fast.modules.Decoder's function.
+
+    phased: the dilations whose convolutions are computed as `Phased` (in half precision; see there)."""
+
+    def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16, phased=(3, 9), wide_last: bool = True):
         super().__init__()
         self.dtype = dtype
+        half = dtype != torch.float32
         layers = list(decoder.model)
         self.first = _conv2d(layers[0], dtype)
         self.ups, self.convs, self.mixes = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
@@ -77,12 +130,14 @@ class FusedDecoder(nn.Module):
             tables = []
             for unit in units:
                 a, conv, b, mix = unit.block
-                self.convs.append(_conv2d(conv, dtype))
+                conv = _conv2d(conv, dtype)
+                self.convs.append(Phased(conv) if half and conv.dilation[1] in phased else conv)
                 self.mixes.append(_conv2d(mix, dtype))
                 tables.append((self._table(a), self._table(b)))
             self.plan.append((self._table(first), tables))
         self.final = self._table(layers[-3])
-        self.last = _conv2d(layers[-2], dtype)
+        last = _conv2d(layers[-2], dtype)
+        self.last = _Last(last) if half and wide_last else last
         self._tune()
 
     def _table(self, module: nn.Module) -> int:
@@ -122,4 +177,4 @@ class FusedDecoder(nn.Module):
                 y = self.mixes[unit](self._snake(y, second))
                 x = y.add_(x)
                 unit += 1
-        return torch.tanh_(self.last(self._snake(x, self.final))).squeeze(2)
+        return torch.tanh(self.last(self._snake(x, self.final))).squeeze(2)
