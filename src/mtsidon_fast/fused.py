@@ -106,6 +106,16 @@ class Phased(nn.Module):
         return y[..., :length].contiguous(memory_format=torch.channels_last) if pad else y
 
 
+def _dilated(phased: Phased) -> nn.Conv2d:
+    """The dilated convolution a Phased was made from."""
+    inner = phased.conv
+    conv = nn.Conv2d(inner.in_channels, inner.out_channels, (1, inner.kernel_size[0]), dilation=(1, phased.dilation),
+                     padding=(0, inner.padding[0] * phased.dilation))
+    conv.weight.data = inner.weight.data.transpose(2, 3).clone()
+    conv.bias.data = inner.bias.data.clone()
+    return conv.to(inner.weight.device, inner.weight.dtype).requires_grad_(False)
+
+
 class _Last(nn.Module):
     """The last convolution (one output channel) with its output padded to eight channels: cuDNN's fast
     half-precision path needs it."""
@@ -153,10 +163,13 @@ class FusedDecoder(nn.Module):
     units: how the residual units of each block are computed, one name for all blocks or one per block. "cudnn":
     convolutions, and a Snake kernel per activation. In half precision on a GPU also the modes of
     mtsidon_fast.units: "hybrid" (cuDNN's dilated convolution, the rest of the unit in one kernel), "kernel" and
-    "rows" (the dilated convolution in a kernel too)."""
+    "rows" (the dilated convolution in a kernel too).
+
+    engines: (rows, frames), the most rows and latent frames of a decode, to run the upsampling and the dilated
+    convolutions as TensorRT engines (mtsidon_fast.trtconv; half precision on a GPU only), built here."""
 
     def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16, calibrate: int = 782,
-                 units: str | tuple = "cudnn"):
+                 units: str | tuple = "cudnn", engines: tuple[int, int] | None = None):
         super().__init__()
         self.dtype = dtype
         layers = list(decoder.model)
@@ -216,6 +229,24 @@ class FusedDecoder(nn.Module):
         self.final = self._table(layers[-3])
         self.last = faster("last convolution", _conv2d(layers[-2], dtype), _Last, length)
         self._tune()
+        if engines is not None and dtype == torch.float16 and device.type == "cuda":
+            from .trtconv import TrtConv
+
+            most_rows, most_frames = engines
+            rows = (1, min(4, most_rows), most_rows)
+            rate, unit = 1, 0
+            for index, up in enumerate(self.ups):
+                frames = tuple(n * rate for n in (1, min(calibrate or most_frames, most_frames), most_frames))
+                self.ups[index] = TrtConv(up, rows, frames)
+                rate *= up.stride[1]
+                # an upsampled length is a few samples short of frames * rate: leave the bounds wide
+                frames = tuple(n * rate for n in (1, min(calibrate or most_frames, most_frames), most_frames))
+                for _ in self.plan[index][1]:
+                    conv = self.convs[unit]
+                    plain = conv if isinstance(conv, nn.Conv2d) else None
+                    source = plain if plain is not None else _dilated(conv)
+                    self.convs[unit] = TrtConv(source, rows, (1, frames[1], frames[2]), fallback=conv)
+                    unit += 1
 
     def _table(self, module: nn.Module) -> int:
         alpha = module.alpha.data.flatten().float().contiguous()
