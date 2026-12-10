@@ -66,7 +66,8 @@ class TrtConv(nn.Module):
     outside rows x length (each (min, opt, max)) are run by `fallback`, conv itself unless given."""
 
     def __init__(self, conv: nn.Module, rows: tuple[int, int, int], length: tuple[int, int, int],
-                 fallback: nn.Module | None = None, cache: Path | None = None, name: str = "conv"):
+                 fallback: nn.Module | None = None, cache: Path | None = None, name: str = "conv",
+                 opt_level: int = 3):
         super().__init__()
         if conv.in_channels % 8 or conv.out_channels % 8 or conv.groups != 1:
             raise ValueError("channel counts must be multiples of 8, in one group")
@@ -84,13 +85,13 @@ class TrtConv(nn.Module):
             for part in (conv.weight, conv.bias):
                 key.update(part.detach().float().cpu().numpy().tobytes())
             key.update(repr((type(conv).__name__, conv.stride, conv.padding, conv.dilation, rows, length,
-                             torch.cuda.get_device_name(), trt.__version__, VERSION)).encode())
+                             torch.cuda.get_device_name(), trt.__version__, VERSION, opt_level)).encode())
             path = Path(cache) / f"{name}-{key.hexdigest()[:16]}.engine"
         self.engine = None
         if path is not None and path.exists():
             self.engine = helpers.runtime().deserialize_cuda_engine(path.read_bytes())
         if self.engine is None:
-            serialized = build(conv, rows, length)
+            serialized = build(conv, rows, length, opt_level)
             if path is not None:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 scratch = path.with_suffix(f".{id(self)}.tmp")
