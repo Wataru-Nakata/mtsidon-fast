@@ -29,10 +29,7 @@ class Conditioner:
 
     model: a Hugging Face Wav2Vec2BertModel with MT-Sidon's weights; kernels, readout: mtsidon_fast.modules;
     mean, var: the latent statistics. dtype: the precision of the pass (the result is float32). graphs=False runs
-    each call eagerly at its own shape; compile=False leaves the layers uncompiled. A shape (rows bucket, frames
-    rounded up to `frame_step`) is captured as a CUDA graph at its `capture_after`-th pass and replayed from
-    then on; the passes before run the same padded pass without a graph, since a capture costs many passes and
-    a corpus has shapes that come once. At most `max_graphs` graphs keep their tensors. Rows are passed
+    each call eagerly at its own shape; compile=False leaves the layers uncompiled. Rows are passed
     `rows_for(frames)` at a time: for sequences of more than `long_frames` frames at most `long_rows` (the
     attention's memory grows with rows * frames^2), for shorter ones at least 8 and as many as hold
     `row_frames` frames in all.
@@ -47,7 +44,7 @@ class Conditioner:
                  dtype: torch.dtype = torch.float16, device: torch.device | str = "cuda", graphs: bool = True,
                  compile: bool = True, fast_kernels: bool = True, frame_step: int = 25,
                  row_buckets=(1, 2, 4, 8, 16, 32, 64), long_frames: int = 1500, long_rows: int = 4,
-                 row_frames: int = 12000, max_graphs: int = 256, capture_after: int = 2, pass_frames: float = 580.0,
+                 row_frames: int = 12000, max_graphs: int = 256, pass_frames: float = 580.0,
                  pass_slope: float = 0.71):
         self.device = torch.device(device)
         self.dtype = dtype
@@ -74,8 +71,6 @@ class Conditioner:
         self.row_buckets = sorted(set(row_buckets))
         self.long_frames, self.long_rows = long_frames, long_rows
         self.max_graphs = max_graphs
-        self.capture_after = capture_after
-        self._seen: dict = {}
         self.row_frames, self.pass_frames, self.pass_slope = row_frames, pass_frames, pass_slope
         self._plans: dict = {}
         self.width = self.model.config.feature_projection_input_dim
@@ -212,18 +207,6 @@ class Conditioner:
         if not self.graphs:
             return self._forward(features, target, background, valid)
         bucket, padded = self._bucket(rows, frames)
-        if (bucket, padded) not in self._graphs:
-            seen = self._seen[bucket, padded] = self._seen.get((bucket, padded), 0) + 1
-            if seen < self.capture_after:  # a shape that may never come back: the same pass, not captured
-                buffers = self._buffers(bucket, padded)
-                buffers[0][:rows, :frames].copy_(features)
-                buffers[1][:rows, :frames].copy_(target)
-                buffers[2][:rows, :frames].copy_(background)
-                buffers[3][:rows, frames:].zero_()
-                if valid is not None:
-                    buffers[3][:rows, :frames].copy_(valid)
-                return self._forward(*buffers)[:rows, :frames]
-            del self._seen[bucket, padded]
         graph, buffers, output = self._entry(bucket, padded)
         static_features, static_target, static_background, mask = buffers
         static_features[:rows, :frames].copy_(features)

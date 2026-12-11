@@ -32,11 +32,9 @@ for step in "${steps[@]}"; do
             rm -rf "$scratch" ;;
         corpus)  # a corpus in its order: the cost before shapes have repeated
             # the first run is thrown away: a run's first segment depends on its place in the job
-            for run in "warm --batch 16 --utterances 200" "batch16 --batch 16" "batch16_c1 --batch 16 --capture-after 1" \
-                       "batch16_c4 --batch 16 --capture-after 4" "batch64 --batch 64" \
-                       "batch64_c1 --batch 64 --capture-after 1" "batch16_stages --batch 16 --stages" \
-                       "sorted16 --batch 16 --sort" "sorted16_c1 --batch 16 --sort --capture-after 1" \
-                       "sorted64 --batch 64 --sort" "single" "sorted_single --sort"; do
+            for run in "warm --batch 16 --utterances 200" "batch16 --batch 16" "batch64 --batch 64" \
+                       "batch16_stages --batch 16 --stages" "sorted16 --batch 16 --sort" \
+                       "sorted64 --batch 64 --sort" "single" "single_stages --stages"; do
                 # shellcheck disable=SC2086
                 $PY tools/bench_corpus.py --out "$OUT" --name $run 2>&1 | grep "^{\|CORPUS DONE\|Error" | cut -c1-600 \
                     || { status=1; echo "$(date -Is) corpus $run failed"; }

@@ -33,7 +33,6 @@ def main():
     parser.add_argument("--segment", type=int, default=200, help="utterances per reported segment")
     parser.add_argument("--stages", action="store_true", help="also time the stages (synchronizes: slower)")
     parser.add_argument("--sort", action="store_true", help="the corpus sorted by length, as a caller can do")
-    parser.add_argument("--capture-after", type=int, default=None, help="Conditioner.capture_after")
     args = parser.parse_args()
 
     import soundfile as sf
@@ -46,8 +45,6 @@ def main():
         waves.sort(key=lambda w: w.numel())
     m = MTSidon.from_pretrained(args.model, diarizer=args.diarizer, **json.loads(args.options))
     m.separate(waves[0][:16000 * 3], 16000)  # engines
-    if args.capture_after is not None:
-        m.conditioner.capture_after = args.capture_after
 
     def contexts():
         d = m.diarizer
@@ -75,7 +72,7 @@ def main():
         row = {"utterances": [start, start + len(part)], "audio_seconds": audio, "seconds": seconds,
                "times_real_time": audio / seconds, "ms_per_input": 1e3 * seconds / len(part),
                "median_call_ms": 1e3 * calls[len(calls) // 2], "slowest_call_ms": 1e3 * calls[-1],
-               "graphs": len(m.conditioner._graphs), "shapes_seen_once": len(m.conditioner._seen),
+               "graphs": len(m.conditioner._graphs),
                "diarizer_contexts": contexts()}
         if args.stages:
             row["stage_ms_per_input"] = {k: round(1e3 * v / len(part), 3) for k, v in m.stages.items()}
