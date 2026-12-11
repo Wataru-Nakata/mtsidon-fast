@@ -27,6 +27,9 @@ def main():
     parser.add_argument("--hours", type=float, default=2.0)
     parser.add_argument("--options", default="{}", help="JSON arguments of MTSidon.from_pretrained")
     parser.add_argument("--name", default="long")
+    parser.add_argument("--timeline", type=float, default=0.0,
+                        help="print each channel's seconds of speech in windows of this many seconds, for the "
+                             "first two repetitions, next to the offline pass on the same window")
     args = parser.parse_args()
 
     import soundfile as sf
@@ -66,6 +69,21 @@ def main():
             worst = min(worst, float(overlap[c, c]))
         table.append(row)
         print(json.dumps(row), flush=True)
+    if args.timeline:
+        from mtsidon_fast.audio import SR, prepare
+
+        step = int(args.timeline * 100)
+        print(f"seconds of speech per channel in windows of {args.timeline:.0f} s: streaming | offline pass on the window")
+        for start in range(0, 2 * per - step + 1, step):
+            window = active[start:start + step].sum(0) / 100
+            line = f"  rep {start // per + 1} {start % per / 100:6.0f} s  " + " ".join(f"{float(x):5.1f}" for x in window)
+            if args.timeline <= 120:
+                a = int(start / 100 * rate)
+                piece = prepare(recording[a:a + int(args.timeline * rate)], rate, m.device)
+                offline = (m.diarizer.offline(piece) > 0.5).float().sum(0) / 100
+                line += "  |  " + " ".join(f"{float(x):5.1f}" for x in offline) + \
+                        f"  | total {float(window.sum()):5.1f} vs {float(offline.sum()):5.1f}"
+            print(line, flush=True)
     energy = result.tracks.pow(2).mean(1).sqrt()
     report = {
         "meeting": args.meeting, "repeats": repeats, "hours": seconds / 3600, "seconds_to_restore": elapsed,
