@@ -158,3 +158,28 @@ class Diarizer:
                 out[i] = result
             start = stop
         return out
+
+    def _streamer(self):
+        if self._streaming is None:
+            from nemotron_diar_trt.api import Diarizer as Streaming
+            from nemotron_diar_trt.config import StreamingConfig
+            from nemotron_diar_trt.trt import BuildOptions, TrtEncoder, ensure_engine, max_seq_len
+
+            streaming = StreamingConfig()
+            encode, longest = None, max_seq_len(streaming)
+            if self.backend == "trt":
+                head = self.dtype != "float32"
+                options = BuildOptions(dtype=self.dtype, head=head, max_len=longest, opt_len=longest)
+                engine = ensure_engine(self.model, self.tag, options, Path(self.cache) / "diarizer", self.rebuild)
+                cfg = self.model.cfg
+                encode = TrtEncoder(engine, cfg.upsample, cfg.n_spk, None if head else self.model.head)
+            self._streaming = Streaming(self.model, streaming, encode, False, True,
+                                        longest if self.backend == "trt" else None)
+        return self._streaming
+
+    @torch.no_grad()
+    def streaming(self, wave: Tensor) -> Tensor:
+        """A prepared waveform [N] at 24 kHz of any length -> probabilities [t10, n_spk] (float32, on the device).
+        The 16 kHz signal is scaled to a peak of 0.9, as MT-Sidon's public inference does for long recordings."""
+        wave16 = scale_peak(resample(wave.to(self.device).float(), SR, FEATURE_RATE))
+        return torch.from_numpy(self._streamer().probabilities(wave16)).to(self.device)
