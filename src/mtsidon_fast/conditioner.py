@@ -44,7 +44,7 @@ class Conditioner:
                  dtype: torch.dtype = torch.float16, device: torch.device | str = "cuda", graphs: bool = True,
                  compile: bool = True, fast_kernels: bool = True, frame_step: int = 25,
                  row_buckets=(1, 2, 4, 8, 16, 32, 64), long_frames: int = 1500, long_rows: int = 4,
-                 row_frames: int = 12000, max_graphs: int = 48, pass_frames: float = 580.0,
+                 row_frames: int = 12000, max_graphs: int = 256, pass_frames: float = 580.0,
                  pass_slope: float = 0.71):
         self.device = torch.device(device)
         self.dtype = dtype
@@ -75,6 +75,7 @@ class Conditioner:
         self._plans: dict = {}
         self.width = self.model.config.feature_projection_input_dim
         self._graphs: collections.OrderedDict = collections.OrderedDict()
+        self._retired: list = []
         self._pool = None
 
     def rows_for(self, frames: int) -> int:
@@ -106,10 +107,15 @@ class Conditioner:
 
     @staticmethod
     def grid(frames: int) -> int:
-        """The padded length of a batch of rows of up to `frames` frames: coarser for longer rows, so that
-        batches of varied inputs meet a limited number of shapes."""
-        step = 25 if frames <= 400 else 50 if frames <= 800 else 100 if frames <= 1600 else 200
+        """The padded length of a pass over rows of different lengths, the longest of `frames` frames: coarser
+        for longer rows, so that batches of varied inputs meet a limited number of shapes."""
+        step = 25 if frames <= 800 else 50 if frames <= 1600 else 100
         return step * math.ceil(frames / step)
+
+    def _padded(self, longest: int, shortest: int) -> int:
+        """The length of a pass over rows of these lengths: rows of one length (one input's speakers) pass as
+        a single call passes them."""
+        return self._bucket(1, longest)[1] if longest == shortest else self.grid(longest)
 
     def _encode(self, hidden: Tensor, mask: Tensor | None) -> Tensor:
         """The encoder layers on [R, T, H]; mask [R, T] (1 for valid frames, the padding at the end) or None.
@@ -167,7 +173,10 @@ class Conditioner:
             output = self._forward(*buffers)
         self._graphs[key] = (graph, buffers, output)
         while len(self._graphs) > self.max_graphs:
-            self._graphs.popitem(last=False)
+            # The least recently used graph gives up its tensors, but the graph object stays until the model
+            # goes: after a graph was destroyed, replays of other graphs failed (CUDA launch failure in
+            # cuGraphLaunch, torch 2.14 with CUDA 13; never seen while every graph was kept).
+            self._retired.append(self._graphs.popitem(last=False)[1][0])
         return self._graphs[key]
 
     @torch.no_grad()
@@ -229,7 +238,7 @@ class Conditioner:
         best, cut = [0.0] + [math.inf] * len(order), [0] * (len(order) + 1)
         for stop in range(1, len(order) + 1):
             for start in range(stop - 1, -1, -1):
-                padded = self.grid(sizes[start])
+                padded = self._padded(sizes[start], sizes[stop - 1])
                 if stop - start > self.rows_for(padded):
                     break
                 cost = best[start] + self._cost(self._parts(stop - start, padded), padded)
@@ -242,7 +251,7 @@ class Conditioner:
         out: list = [None] * len(rows)
         for start, stop in reversed(bounds):
             batch, lengths = order[start:stop], sizes[start:stop]
-            padded = self.grid(lengths[0])
+            padded = self._padded(lengths[0], lengths[-1])
             x = torch.zeros(len(batch), padded, self.width, device=self.device)
             target = torch.zeros(len(batch), padded, device=self.device)
             background = torch.zeros(len(batch), padded, device=self.device)

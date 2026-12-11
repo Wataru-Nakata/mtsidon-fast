@@ -22,7 +22,6 @@ OFFLINE_FRAMES = 1504  # encoder frames (80 ms) of the longest offline input, 12
 BATCH_ROWS = 16  # offline_many: the most inputs in one encoder pass
 BATCH_FRAMES = 8192  # and the most encoder frames in it, padding included
 ROW_BUCKETS = (1, 2, 4, 8, 16)  # an encoder pass is padded to one of these row counts
-MAX_CONTEXTS = 64  # TensorRT execution contexts kept, one per input shape
 
 
 def grid(frames: int) -> int:
@@ -92,13 +91,7 @@ class Diarizer:
             seq[row, :pre.size(1)] = pre[0]
         lengths = torch.full((rows,), seq.size(1), dtype=torch.int32, device=seq.device)  # unused rows: whole
         lengths[:len(pres)] = torch.tensor(frames, dtype=torch.int32, device=seq.device)
-        key, contexts = tuple(seq.shape[:2]), encoder.contexts
-        if key in contexts:
-            contexts[key] = contexts.pop(key)  # the most recently used last
-        elif len(contexts) >= MAX_CONTEXTS:
-            torch.cuda.synchronize(self.device)  # a context's work must have ended before it is destroyed
-            del contexts[next(iter(contexts))]
-        encoder.graph_mode = key
+        encoder.graph_mode = tuple(seq.shape[:2])  # the grid allows about 40 lengths: every context is kept
         try:
             probabilities = encoder(seq, lengths)
         finally:

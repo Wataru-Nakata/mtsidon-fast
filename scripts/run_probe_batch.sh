@@ -6,7 +6,7 @@
 # kernels). The short inputs of the batch benchmark with at most 16 graphs held, once per variant given.
 # Needs PY (the command that runs the environment's python: several words, so it is not quoted) and OUT.
 set -uo pipefail
-variants=("$@"); [[ ${#variants[@]} -gt 0 ]] || variants=(blocking+keep_tensors keep_tensors cudnn+keep_tensors eager+keep_tensors plain+keep_tensors)
+variants=("$@"); [[ ${#variants[@]} -gt 0 ]] || variants=(default default default keep_tensors_no_empty_cache)
 n=0
 for variant in "${variants[@]}"; do
     n=$((n + 1))

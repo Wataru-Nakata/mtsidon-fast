@@ -197,14 +197,59 @@ def diarizer_times(m, waves, rate: int, repeat: int) -> dict:
     return out
 
 
+def decoder_times(m, repeat: int) -> dict:
+    """What a new input shape costs the decoder: latents of 16 lengths (3-10 s), each decoded after a decode of
+    another length ("new_shape") and after a decode of its own length ("same_shape"), with 1 and with 4 rows;
+    and the 16 single rows in one many() call."""
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    frames = [150 + 23 * i for i in range(16)]
+    out, width = {"frames": frames}, m.conditioner.mean.numel()
+    for rows in (1, 4):
+        zs = [(torch.randn(rows, n, width, generator=generator).to(m.device) * m.conditioner.std
+               + m.conditioner.mean) for n in frames]
+
+        def timed(z, before):
+            runs = []
+            for _ in range(repeat):
+                m.decoder(before)
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                m.decoder(z)
+                torch.cuda.synchronize()
+                runs.append(time.perf_counter() - t0)
+            return statistics.median(runs)
+
+        for z in zs:
+            m.decoder(z)
+        out[f"rows{rows}_new_shape"] = 1e3 * statistics.mean(timed(z, zs[i - 1]) for i, z in enumerate(zs))
+        out[f"rows{rows}_same_shape"] = 1e3 * statistics.mean(timed(z, z) for z in zs)
+        if rows == 1:
+            singles = [z[0] for z in zs]
+            m.decoder.many(singles)
+            runs = []
+            for _ in range(repeat):
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                m.decoder.many(singles)
+                torch.cuda.synchronize()
+                runs.append(time.perf_counter() - t0)
+            out["rows1_many"] = 1e3 * statistics.median(runs) / len(singles)
+    print("decoder, ms per decode:", json.dumps(out), flush=True)
+    return out
+
+
 def patch_eviction(conditioner, variant: str, limit: int) -> None:
     """For finding what goes wrong when the conditioner drops a CUDA graph: hold at most `limit` graphs and, for
     the entry that leaves, "drop" everything (what the conditioner does), "graveyard": keep everything alive,
     "keep_tensors": destroy the graph only, "keep_graph": free its buffers and output only, "sync": synchronize
-    first, "no_empty_cache": drop, with torch.cuda.empty_cache (called when a capture begins) disabled."""
+    first, "no_empty_cache": drop, with torch.cuda.empty_cache (called when a capture begins) disabled,
+    "keep_tensors_no_empty_cache": both, "default": the conditioner's own rule with this limit."""
+    if variant == "default":
+        conditioner.max_graphs = limit
+        return
     original, grave = conditioner._entry, []
     conditioner.max_graphs = 10**9
-    if variant == "no_empty_cache":
+    if variant.endswith("no_empty_cache"):
         torch.cuda.empty_cache = lambda: None
 
     def entry(rows, frames):
@@ -217,7 +262,7 @@ def patch_eviction(conditioner, variant: str, limit: int) -> None:
             _, (graph, buffers, output) = conditioner._graphs.popitem(last=False)
             if variant == "graveyard":
                 grave.append((graph, buffers, output))
-            elif variant == "keep_tensors":
+            elif variant.startswith("keep_tensors"):
                 grave.append((buffers, output))
             elif variant == "keep_graph":
                 grave.append(graph)
@@ -284,7 +329,7 @@ def main():
         print("BATCH CHECK DONE" if not failures else f"BATCH CHECK FAILED ({failures})")
         raise SystemExit(1 if failures else 0)
 
-    sections = set(args.only.split(",")) if args.only else {"rows", "diarizer", "speakers", "mixed", "detect"}
+    sections = set(args.only.split(",")) if args.only else {"rows", "diarizer", "decoder", "speakers", "mixed", "detect"}
     peak = H200_FP16_DENSE
     report = {"options": options, "gpu": torch.cuda.get_device_name(), "torch": torch.__version__, "peak": peak}
     short, rate = clips(meeting, 16, 3.0, 10.0)
@@ -293,6 +338,8 @@ def main():
         report["rows"] = rows_sweep(m, args.repeat)
     if "diarizer" in sections:
         report["diarizer"] = diarizer_times(m, short, rate, args.repeat)
+    if "decoder" in sections:
+        report["decoder"] = decoder_times(m, args.repeat)
     if "speakers" in sections:
         report["speakers"] = {}
         for label, waves in [("3-10 s", short)] * ("short" in args.sets) + [("20-30 s", long)] * ("long" in args.sets):
