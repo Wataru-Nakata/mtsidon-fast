@@ -71,7 +71,7 @@ def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
 class WaveDecoder:
     def __init__(self, decoder: Decoder, *, backend: str = "fused", dtype: str | None = None,
                  chunk: int | None = None, context: int = 16, max_rows: int = 8, budget: int = 3200,
-                 slack: int = 256,
+                 slack: int = 350,
                  cache: Path | None = None, tag: str = "decoder", rebuild: bool = False,
                  engines: bool = True, engine_blocks: tuple[int, ...] | None = None):
         """backend "fused" (mtsidon_fast.fused; float16 by default), "trt" (one TensorRT engine of the whole
@@ -98,7 +98,7 @@ class WaveDecoder:
         # The most frames decoded at once, over all rows: the time per frame does not improve beyond about 3,000
         # (1 x 3,064: 4.26 us, 2 x 3,064: 4.28, 4 x 782: 4.43, 8 x 766: 4.35), and the memory grows with it.
         self.budget = max(budget, chunk + 2 * context)
-        self.slack = slack  # many(): pieces up to this many frames shorter are padded into a decode
+        self.slack = slack  # many(): what a decode costs whatever it holds, in frames
         self.latent = decoder.model[0].in_channels
         self.per_frame = decoder_per_frame(decoder)  # multiply-adds per latent frame (flops.py)
         self.flops = 0  # of the calls so far
@@ -182,15 +182,27 @@ class WaveDecoder:
                 lo, hi = max(0, a - self.context), min(frames, a + chunk + self.context)
                 jobs.append((hi - lo, k, a, lo, hi, min(chunk, frames - a)))
         jobs.sort(key=lambda job: -job[0])
-        slack = self.slack if self.backend == "fused" else 0
-        start = 0
-        while start < len(jobs):
-            longest = jobs[start][0]
-            most = max(1, min(self.max_rows, self.budget // longest))
-            stop = start + 1
-            while stop < len(jobs) and stop - start < most and longest - jobs[stop][0] <= slack:
-                stop += 1
+        # Cut the pieces, longest first, into decodes, each padded to its longest piece: a decode costs about
+        # `slack` frames (1.5 ms) whatever it holds and its frames cost the same in any decode, so the cut with
+        # the fewest frames and decodes is the fastest. Only the fused decoder takes pieces of different lengths.
+        ragged = self.backend == "fused"
+        best, cut = [0] + [1 << 60] * len(jobs), [0] * (len(jobs) + 1)
+        for stop in range(1, len(jobs) + 1):
+            for start in range(stop - 1, -1, -1):
+                longest = jobs[start][0]
+                if (stop - start > max(1, min(self.max_rows, self.budget // longest))
+                        or not ragged and jobs[stop - 1][0] != longest):
+                    break
+                cost = best[start] + self.slack + (stop - start) * longest
+                if cost < best[stop]:
+                    best[stop], cut[stop] = cost, start
+        bounds, stop = [], len(jobs)
+        while stop:
+            bounds.append((cut[stop], stop))
+            stop = cut[stop]
+        for start, stop in reversed(bounds):
             batch = jobs[start:stop]
+            longest = batch[0][0]
             z = torch.zeros(len(batch), self.latent, longest, device=device)
             for row, (length, k, _, lo, hi, _) in enumerate(batch):
                 z[row, :, :length] = latents[k][lo:hi].float().T
@@ -202,5 +214,4 @@ class WaveDecoder:
             for wave, (length, k, a, lo, _, kept) in zip(waves, batch):
                 keep = wave[:self.decoder.samples_of(length)][(a - lo) * HOP:(a - lo + kept) * HOP]
                 outs[k][a * HOP:a * HOP + keep.numel()] = keep
-            start = stop
         return outs

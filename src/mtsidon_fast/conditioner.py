@@ -32,14 +32,20 @@ class Conditioner:
     each call eagerly at its own shape; compile=False leaves the layers uncompiled. Rows are passed
     `rows_for(frames)` at a time: for sequences of more than `long_frames` frames at most `long_rows` (the
     attention's memory grows with rows * frames^2), for shorter ones at least 8 and as many as hold
-    `row_frames` frames in all. A row count between two buckets is padded to the next bucket or passed as
-    several passes, whichever costs less when a pass costs `pass_frames` frames of one row on top of its rows."""
+    `row_frames` frames in all.
+
+    A row count between two buckets is padded to the next bucket or passed as several passes, whichever costs
+    less by `_cost`: a pass of n = rows * frames row-frames takes about 2.2 ms + 2.7 us n while it is small and
+    3.8 us n once it fills the GPU (n above 2,000), measured on an H200 from 150 to 1,500 frames and 1 to 64
+    rows. In row-frames that is max(pass_frames + pass_slope * n, n). So 7 rows of 30 s are passed as 4, 2 and 1
+    (44 ms, against 47 ms padded to 8), and 7 rows of 10 s as one pass of 8 (15.4 against 16.0 ms)."""
 
     def __init__(self, model: nn.Module, kernels: nn.Module, readout: nn.Module, mean: Tensor, var: Tensor, *,
                  dtype: torch.dtype = torch.float16, device: torch.device | str = "cuda", graphs: bool = True,
                  compile: bool = True, fast_kernels: bool = True, frame_step: int = 25,
                  row_buckets=(1, 2, 4, 8, 16, 32, 64), long_frames: int = 1500, long_rows: int = 4,
-                 row_frames: int = 12000, max_graphs: int = 48, pass_frames: int = 750):
+                 row_frames: int = 12000, max_graphs: int = 48, pass_frames: float = 580.0,
+                 pass_slope: float = 0.71):
         self.device = torch.device(device)
         self.dtype = dtype
         model = model.eval().requires_grad_(False)
@@ -65,7 +71,8 @@ class Conditioner:
         self.row_buckets = sorted(set(row_buckets))
         self.long_frames, self.long_rows = long_frames, long_rows
         self.max_graphs = max_graphs
-        self.row_frames, self.pass_frames = row_frames, pass_frames
+        self.row_frames, self.pass_frames, self.pass_slope = row_frames, pass_frames, pass_slope
+        self._plans: dict = {}
         self.width = self.model.config.feature_projection_input_dim
         self._graphs: collections.OrderedDict = collections.OrderedDict()
         self._pool = None
@@ -75,20 +82,27 @@ class Conditioner:
         most = self.long_rows if frames > self.long_frames else max(8, self.row_frames // max(frames, 1))
         return max([size for size in self.row_buckets if size <= most] or self.row_buckets[:1])
 
+    def _cost(self, parts: list[int], frames: int) -> float:
+        """What passes of these row counts cost, in row-frames of a large pass."""
+        total = 0.0
+        for part in parts:
+            n = next(size for size in self.row_buckets if size >= part) * frames
+            total += max(self.pass_frames + self.pass_slope * n, n)
+        return total
+
     def _parts(self, rows: int, frames: int) -> list[int]:
         """Row counts of the passes for `rows` rows of `frames` frames (at most a bucket's worth): one pass padded
         to the next bucket, or the bucket below and the rest, whichever is cheaper."""
-        bucket = next(size for size in self.row_buckets if size >= rows)
-        if bucket == rows:
-            return [rows]
-        below = max(size for size in self.row_buckets if size <= rows)
-        rest = self._parts(rows - below, frames)
-
-        def cost(parts: list[int]) -> int:
-            return sum(self.pass_frames + next(size for size in self.row_buckets if size >= part) * frames
-                       for part in parts)
-
-        return [rows] if cost([rows]) <= cost([below] + rest) else [below] + rest
+        key = (rows, frames, self.pass_frames, self.pass_slope)
+        if key not in self._plans:
+            bucket = next(size for size in self.row_buckets if size >= rows)
+            if bucket == rows:
+                self._plans[key] = [rows]
+            else:
+                split = [max(size for size in self.row_buckets if size <= rows)]
+                split += self._parts(rows - split[0], frames)
+                self._plans[key] = [rows] if self._cost([rows], frames) <= self._cost(split, frames) else split
+        return self._plans[key]
 
     @staticmethod
     def grid(frames: int) -> int:
@@ -206,33 +220,36 @@ class Conditioner:
         return output.clone() if copy else output
 
     @torch.no_grad()
-    def many(self, features: list[Tensor], rows: list[tuple[int, Tensor, Tensor]], slack: int = 50) -> list[Tensor]:
+    def many(self, features: list[Tensor], rows: list[tuple[int, Tensor, Tensor]]) -> list[Tensor]:
         """The rows of several inputs. features: per input [T, width]; rows: (input, target [T], background [T]),
-        T that input's frames -> per row, raw latents [T, D]. Rows are taken longest first and passed together,
-        `rows_for` at a time, while they are at most `slack` frames or a fifth shorter than the pass (`grid` of
-        its longest row); the shorter ones are padded and masked."""
+        T that input's frames -> per row, raw latents [T, D]. Rows are taken longest first and cut into passes,
+        each padded to `grid` of its longest row and its shorter rows masked: the cut with the least `_cost`."""
         order = sorted(range(len(rows)), key=lambda r: -features[rows[r][0]].size(0))
+        sizes = [features[rows[r][0]].size(0) for r in order]
+        best, cut = [0.0] + [math.inf] * len(order), [0] * (len(order) + 1)
+        for stop in range(1, len(order) + 1):
+            for start in range(stop - 1, -1, -1):
+                padded = self.grid(sizes[start])
+                if stop - start > self.rows_for(padded):
+                    break
+                cost = best[start] + self._cost(self._parts(stop - start, padded), padded)
+                if cost < best[stop]:
+                    best[stop], cut[stop] = cost, start
+        bounds, stop = [], len(order)
+        while stop:
+            bounds.append((cut[stop], stop))
+            stop = cut[stop]
         out: list = [None] * len(rows)
-        start = 0
-        while start < len(order):
-            padded = self.grid(features[rows[order[start]][0]].size(0))
-            most = self.rows_for(padded)
-            stop = start + 1
-            while (stop < len(order) and stop - start < most
-                   and padded - features[rows[order[stop]][0]].size(0) <= max(slack, padded // 5)):
-                stop += 1
-            batch = order[start:stop]
+        for start, stop in reversed(bounds):
+            batch, lengths = order[start:stop], sizes[start:stop]
+            padded = self.grid(lengths[0])
             x = torch.zeros(len(batch), padded, self.width, device=self.device)
             target = torch.zeros(len(batch), padded, device=self.device)
             background = torch.zeros(len(batch), padded, device=self.device)
-            lengths = []
             for i, r in enumerate(batch):
                 source, t, b = rows[r]
-                n = features[source].size(0)
-                x[i, :n], target[i, :n], background[i, :n] = features[source], t, b
-                lengths.append(n)
+                x[i, :lengths[i]], target[i, :lengths[i]], background[i, :lengths[i]] = features[source], t, b
             latents = self(x, target, background, lengths=lengths)
             for i, r in enumerate(batch):
                 out[r] = latents[i, :lengths[i]]
-            start = stop
         return out

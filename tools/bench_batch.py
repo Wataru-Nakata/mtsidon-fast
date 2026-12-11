@@ -164,6 +164,66 @@ def rows_sweep(m, repeat: int) -> dict:
     return out
 
 
+def diarizer_times(m, waves, rate: int, repeat: int) -> dict:
+    """Where the diarizer's time goes on inputs of different lengths: the front end of each input, the encoder
+    on one shape again and again, on a new shape at every call, and the whole offline pass one by one and
+    together."""
+    from mtsidon_fast.audio import prepare
+
+    diarizer = m.diarizer
+    prepared = [prepare(w, rate, m.device) for w in waves]
+
+    def timed(fn):
+        fn()
+        runs = []
+        for _ in range(repeat):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            fn()
+            torch.cuda.synchronize()
+            runs.append(time.perf_counter() - t0)
+        return 1e3 * statistics.median(runs) / len(prepared)
+
+    pres = [diarizer._pre_encode(w) for w in prepared]
+    out = {"front_end": timed(lambda: [diarizer._pre_encode(w) for w in prepared]),
+           "offline_one_by_one": timed(lambda: [diarizer.offline(w) for w in prepared]),
+           "offline_many": timed(lambda: diarizer.offline_many(prepared))}
+    if diarizer.backend == "trt":
+        encoder = diarizer._offline_encoder()
+        out["encoder_new_shape_each_call"] = timed(lambda: [encoder(p) for p in pres])
+        out["encoder_same_shape"] = timed(lambda: [encoder(pres[0]) for _ in pres])
+        out["encoder_frames"] = sorted(int(p.size(1)) for p in pres)
+    print("diarizer, ms per input:", json.dumps(out), flush=True)
+    return out
+
+
+def patch_eviction(conditioner, variant: str, limit: int) -> None:
+    """For finding what goes wrong when the conditioner drops a CUDA graph: hold at most `limit` graphs and, for
+    the entry that leaves, "drop" everything (what the conditioner does), "graveyard": keep everything alive,
+    "keep_tensors": destroy the graph only, "keep_graph": free its buffers and output only, "sync": synchronize
+    first, "no_empty_cache": drop, with torch.cuda.empty_cache (called when a capture begins) disabled."""
+    original, grave = conditioner._entry, []
+    conditioner.max_graphs = 10**9
+    if variant == "no_empty_cache":
+        torch.cuda.empty_cache = lambda: None
+
+    def entry(rows, frames):
+        out = original(rows, frames)
+        while len(conditioner._graphs) > limit:
+            if variant == "sync":
+                torch.cuda.synchronize()
+            _, (graph, buffers, output) = conditioner._graphs.popitem(last=False)
+            if variant == "graveyard":
+                grave.append((graph, buffers, output))
+            elif variant == "keep_tensors":
+                grave.append((buffers, output))
+            elif variant == "keep_graph":
+                grave.append(graph)
+        return out
+
+    conditioner._entry = entry
+
+
 def check(m, ami: Path, repeat: int) -> int:
     """In float32 a batch gives what the single calls give: the same speakers, the waveforms to rounding."""
     short, rate = clips(ami, 12, 3.0, 30.0)
@@ -198,6 +258,7 @@ def main():
     parser.add_argument("--speakers", default="1,2,3,4,5,6,7,8", help="the speaker counts of the speakers section")
     parser.add_argument("--sets", default="short,long", help="the input sets of the speakers section")
     parser.add_argument("--max-graphs", type=int, default=None, help="the conditioner's limit on held CUDA graphs")
+    parser.add_argument("--evict", default=None, help="a variant of patch_eviction, with --max-graphs as its limit")
     args = parser.parse_args()
 
     from mtsidon_fast import MTSidon
@@ -213,19 +274,23 @@ def main():
     m.diarizer  # load it now
     if args.max_graphs:
         m.conditioner.max_graphs = args.max_graphs
+    if args.evict:
+        patch_eviction(m.conditioner, args.evict, args.max_graphs or 16)
     meeting = Path(args.ami) / "ES2004a.Mix-Headset.wav"
     if args.check:
         failures = check(m, meeting, args.repeat)
         print("BATCH CHECK DONE" if not failures else f"BATCH CHECK FAILED ({failures})")
         raise SystemExit(1 if failures else 0)
 
-    sections = set(args.only.split(",")) if args.only else {"rows", "speakers", "mixed", "detect"}
+    sections = set(args.only.split(",")) if args.only else {"rows", "diarizer", "speakers", "mixed", "detect"}
     peak = H200_FP16_DENSE
     report = {"options": options, "gpu": torch.cuda.get_device_name(), "torch": torch.__version__, "peak": peak}
     short, rate = clips(meeting, 16, 3.0, 10.0)
     long, _ = clips(meeting, 8, 20.0, 30.0)
     if "rows" in sections:
         report["rows"] = rows_sweep(m, args.repeat)
+    if "diarizer" in sections:
+        report["diarizer"] = diarizer_times(m, short, rate, args.repeat)
     if "speakers" in sections:
         report["speakers"] = {}
         for label, waves in [("3-10 s", short)] * ("short" in args.sets) + [("20-30 s", long)] * ("long" in args.sets):
