@@ -132,16 +132,21 @@ def test_graph_replay_on_padded_shapes():
         background = (torch.rand(rows, frames, device="cuda", generator=generator) > 0.5).float()
         conditioner.graphs = True
         assert conditioner._bucket(rows, frames) != (rows, frames)
-        conditioner.flops = 0
-        replayed = conditioner(features, target, background)
-        counted = conditioner.flops
+        passes = []
+        for _ in range(3):  # the padded pass without a graph, the capture, a replay
+            conditioner.flops = 0
+            passes.append(conditioner(features, target, background))
+            counted = conditioner.flops
+        assert conditioner._graphs and not conditioner._seen
         conditioner.flops = 0
         conditioner.graphs = False
         eager = conditioner(features, target, background)
         assert counted == conditioner.flops  # the same work counted, however the rows are passed
-        assert replayed.shape == eager.shape == (rows, frames, 32)
-        error = (replayed - eager).abs().max() / eager.abs().max()
-        assert error < 1e-3, (rows, frames, float(error))
+        for replayed in passes:
+            assert replayed.shape == eager.shape == (rows, frames, 32)
+            error = (replayed - eager).abs().max() / eager.abs().max()
+            assert error < 1e-3, (rows, frames, float(error))
+        assert (passes[0] - passes[2]).abs().max() / eager.abs().max() < 1e-5  # the same pass, captured or not
 
 
 @pytest.mark.skipif(not MODEL, reason="needs MTSIDON_FAST_MODEL")
