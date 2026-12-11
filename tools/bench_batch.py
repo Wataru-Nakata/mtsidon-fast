@@ -195,6 +195,9 @@ def main():
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--only", default=None, help="comma-separated sections: rows, speakers, mixed, detect")
+    parser.add_argument("--speakers", default="1,2,3,4,5,6,7,8", help="the speaker counts of the speakers section")
+    parser.add_argument("--sets", default="short,long", help="the input sets of the speakers section")
+    parser.add_argument("--max-graphs", type=int, default=None, help="the conditioner's limit on held CUDA graphs")
     args = parser.parse_args()
 
     from mtsidon_fast import MTSidon
@@ -208,6 +211,8 @@ def main():
                    **options}
     m = MTSidon.from_pretrained(args.model, diarizer=args.diarizer, **options)
     m.diarizer  # load it now
+    if args.max_graphs:
+        m.conditioner.max_graphs = args.max_graphs
     meeting = Path(args.ami) / "ES2004a.Mix-Headset.wav"
     if args.check:
         failures = check(m, meeting, args.repeat)
@@ -223,8 +228,8 @@ def main():
         report["rows"] = rows_sweep(m, args.repeat)
     if "speakers" in sections:
         report["speakers"] = {}
-        for label, waves in (("3-10 s", short), ("20-30 s", long)):
-            for k in range(1, 9):
+        for label, waves in [("3-10 s", short)] * ("short" in args.sets) + [("20-30 s", long)] * ("long" in args.sets):
+            for k in [int(k) for k in args.speakers.split(",")]:
                 entry = compare(m, waves, rate, k, args.repeat, peak, stages=k in (1, 4))
                 report["speakers"][f"{label} k{k}"] = entry
                 show(f"{label}, {k} speakers", entry)
