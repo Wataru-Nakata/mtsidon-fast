@@ -208,6 +208,8 @@ def patch_eviction(conditioner, variant: str, limit: int) -> None:
         torch.cuda.empty_cache = lambda: None
 
     def entry(rows, frames):
+        new = (rows, frames) not in conditioner._graphs
+        print(f"  graph {'captured' if new else 'replayed'}: {rows} rows x {frames} frames", file=sys.stderr, flush=True)
         out = original(rows, frames)
         while len(conditioner._graphs) > limit:
             if variant == "sync":
