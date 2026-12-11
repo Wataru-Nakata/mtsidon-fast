@@ -173,8 +173,9 @@ def check(m, ami: Path, repeat: int) -> int:
         singles = [m.separate(w, rate, speakers=k) for w, k in zip(short, known)]
         batch = m.separate_batch(short, rate, speakers=speakers)
         a = agreement(singles, batch)
-        given = m.restore_batch(short, rate, [r.activities for r in batch])
-        again = [snr(g.tracks, b.tracks) for g, b in zip(given, batch) if b.tracks.numel()]
+        activities = [r.activities for r in batch]  # restore_batch against restore, on these activities
+        given = m.restore_batch(short, rate, activities)
+        again = [snr(g.tracks, m.restore(w, rate, a).tracks) for g, w, a in zip(given, short, activities)]
         ok = (a["same_speakers"] == a["inputs"] and a["compared"] > 0 and a["snr_min"] > 50
               and a["probabilities_max_diff"] < 1e-3 and min(again) > 50)
         failures += not ok
