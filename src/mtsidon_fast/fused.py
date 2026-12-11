@@ -48,23 +48,29 @@ def _sin2(y, FAST: tl.constexpr):
 
 
 @triton.jit
-def _snake(X, Y, A, R, N, C: tl.constexpr, FAST: tl.constexpr, BLOCK: tl.constexpr):
-    """Y = snake(X) for N elements of [rows, C] memory; A, R [C] float32: alpha and 1 / alpha."""
+def _snake(X, Y, A, R, L, N, T, C: tl.constexpr, MASK: tl.constexpr, FAST: tl.constexpr, BLOCK: tl.constexpr):
+    """Y = snake(X). With MASK, a row's samples from its length L[row] on are written as zeros."""
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = offs < N
     channel = offs % C
     x = tl.load(X + offs, mask=live, other=0.0).to(tl.float32)
     y = x + tl.load(R + channel) * _sin2(x * tl.load(A + channel), FAST)
+    if MASK:
+        y = tl.where((offs // C) % T < tl.load(L + offs // (C * T), mask=live, other=0), y, 0.0)
     tl.store(Y + offs, y.to(Y.dtype.element_ty), mask=live)
 
 
 @triton.jit
-def _add_snake(H, X, XO, UO, A, R, N, C: tl.constexpr, KEEP: tl.constexpr, FAST: tl.constexpr, BLOCK: tl.constexpr):
-    """s = X + H, written to XO if KEEP, and UO = snake(s) (of the float32 sum)."""
+def _add_snake(H, X, XO, UO, A, R, L, N, T, C: tl.constexpr, MASK: tl.constexpr, KEEP: tl.constexpr,
+               FAST: tl.constexpr, BLOCK: tl.constexpr):
+    """s = X + H, written to XO if KEEP, and UO = snake(s) (of the float32 sum). With MASK, a row's samples from
+    its length L[row] on are zeros in both."""
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = offs < N
     channel = offs % C
     x = tl.load(X + offs, mask=live, other=0.0).to(tl.float32) + tl.load(H + offs, mask=live, other=0.0).to(tl.float32)
+    if MASK:
+        x = tl.where((offs // C) % T < tl.load(L + offs // (C * T), mask=live, other=0), x, 0.0)
     if KEEP:
         tl.store(XO + offs, x.to(XO.dtype.element_ty), mask=live)
     y = x + tl.load(R + channel) * _sin2(x * tl.load(A + channel), FAST)
@@ -81,23 +87,31 @@ def _layout(x: Tensor) -> Tensor:
     return x if x.is_contiguous(memory_format=torch.channels_last) else x.contiguous(memory_format=torch.channels_last)
 
 
-def snake(x: Tensor, alpha: Tensor, recip: Tensor, out: Tensor | None = None) -> Tensor:
+def snake(x: Tensor, alpha: Tensor, recip: Tensor, out: Tensor | None = None,
+          lengths: Tensor | None = None) -> Tensor:
     """x + recip sin(alpha x)^2 on a channels-last [B, C, 1, T] tensor; alpha, recip: float32 [C]. Written into
-    `out` (same shape and layout) when given, else in place. Returns the result."""
+    `out` (same shape and layout) when given, else in place. Returns the result. lengths: int32 [B], the valid
+    samples of each row; the result is zero from there on (snake(0) is 0, so this is the Snake of a row whose
+    padding is zero)."""
     x = _layout(x)
     out = x if out is None else out
     n = x.numel()
-    _snake[(triton.cdiv(n, BLOCK),)](x, out, alpha, recip, n, C=x.size(1), FAST=_fast(x), BLOCK=BLOCK, num_warps=WARPS)
+    _snake[(triton.cdiv(n, BLOCK),)](x, out, alpha, recip, alpha if lengths is None else lengths, n, x.size(3),
+                                     C=x.size(1), MASK=lengths is not None, FAST=_fast(x), BLOCK=BLOCK,
+                                     num_warps=WARPS)
     return out
 
 
-def add_snake(h: Tensor, x: Tensor, u: Tensor, alpha: Tensor, recip: Tensor, keep: bool = True) -> None:
+def add_snake(h: Tensor, x: Tensor, u: Tensor, alpha: Tensor, recip: Tensor, keep: bool = True,
+              lengths: Tensor | None = None) -> None:
     """x += h (not written with keep=False) and u = snake(x + h), on channels-last [B, C, 1, T] tensors of one
-    shape; u may be any of them."""
+    shape; u may be any of them. lengths: int32 [B], the valid samples of each row; the sum and u are zero from
+    there on."""
     h = _layout(h)
     n = x.numel()
-    _add_snake[(triton.cdiv(n, BLOCK),)](h, x, x, u, alpha, recip, n, C=x.size(1), KEEP=keep, FAST=_fast(x),
-                                         BLOCK=BLOCK, num_warps=WARPS)
+    _add_snake[(triton.cdiv(n, BLOCK),)](h, x, x, u, alpha, recip, alpha if lengths is None else lengths, n,
+                                         x.size(3), C=x.size(1), MASK=lengths is not None, KEEP=keep,
+                                         FAST=_fast(x), BLOCK=BLOCK, num_warps=WARPS)
 
 
 def _conv2d(conv: nn.Module, dtype: torch.dtype) -> nn.Module:
@@ -199,7 +213,12 @@ class FusedDecoder(nn.Module):
     `engine_blocks` (all by default) as TensorRT engines (mtsidon_fast.trtconv; half precision on a GPU only).
     They are built here, or read from the directory `cache` when it has them. TensorRT's half-precision
     convolutions are faster than cuDNN's but accumulate in half precision: the wider the layer, the more it costs
-    in accuracy (mtsidon_fast.decoder.WaveDecoder has the numbers)."""
+    in accuracy (mtsidon_fast.decoder.WaveDecoder has the numbers).
+
+    forward(z, lengths): rows of different lengths in one decode. z is zero from each row's length (latent
+    frames) on, and every Snake and sum writes zeros beyond the row's samples at its rate, so each convolution
+    sees what it sees at the end of a sequence: zeros. A row's samples are then those of the row decoded alone
+    (`samples_of(length)` of them; what follows them in the output is not meaningful)."""
 
     def __init__(self, decoder: Decoder, dtype: torch.dtype = torch.float16, calibrate: int = 782,
                  engines: tuple[int, int] | None = None, engine_blocks: tuple[int, ...] | None = None, cache=None):
@@ -226,12 +245,14 @@ class FusedDecoder(nn.Module):
 
         self.first = _conv2d(layers[0], dtype)
         self.ups, self.convs, self.mixes = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
+        self.up_lengths: list[tuple[int, int]] = []  # per block (stride, extra): n samples in, n * stride + extra out
         self._tables: list[Tensor] = []
         self.plan = []  # per block: (table of its Snake, [(table, table) per residual unit])
         length = calibrate
         for index, block in enumerate(blocks):
             first, up, *residual = block.block
             self.ups.append(_conv2d(up, dtype))
+            self.up_lengths.append((up.stride[0], up.kernel_size[0] - 2 * up.padding[0] - up.stride[0]))
             length *= up.stride[0]
             tables = []
             for unit in residual:
@@ -282,38 +303,49 @@ class FusedDecoder(nn.Module):
         self._tables = [fn(t) for t in self._tables]
         return super()._apply(fn, *args, **kwargs)
 
-    def _snake(self, x: Tensor, table: int, out: Tensor | None = None) -> Tensor:
-        return snake(x, self._tables[table], self._tables[table + 1], out)
+    def _snake(self, x: Tensor, table: int, out: Tensor | None = None, lengths: Tensor | None = None) -> Tensor:
+        return snake(x, self._tables[table], self._tables[table + 1], out, lengths)
 
-    def _block(self, index: int, x: Tensor) -> Tensor:
+    def _block(self, index: int, x: Tensor, lengths: Tensor | None = None) -> Tensor:
         """The residual units of block `index` on its upsampled input x [B, C, 1, T], and the Snake that follows
-        the block (the next block's, or the one before the last convolution). x is overwritten."""
+        the block (the next block's, or the one before the last convolution). x is overwritten. lengths: the
+        valid samples of each row of x."""
         tables = self.plan[index][1]
         following = self.plan[index + 1][0] if index + 1 < len(self.plan) else self.final
         unit = sum(len(units) for _, units in self.plan[:index])
-        u = self._snake(x, tables[0][0], torch.empty_like(x))  # x is needed for the sum
+        u = self._snake(x, tables[0][0], torch.empty_like(x), lengths)  # x is needed for the sum
         for i, (_, second) in enumerate(tables):
-            y = self.mixes[unit](self._snake(self.convs[unit](u), second))
+            y = self.mixes[unit](self._snake(self.convs[unit](u), second, None, lengths))
             last = i + 1 == len(tables)
             table = following if last else tables[i + 1][0]
-            add_snake(y, x, u, self._tables[table], self._tables[table + 1], keep=not last)
+            add_snake(y, x, u, self._tables[table], self._tables[table + 1], keep=not last, lengths=lengths)
             unit += 1
         return u
 
     @torch.no_grad()
-    def forward(self, z: Tensor) -> Tensor:
+    def forward(self, z: Tensor, lengths: Tensor | None = None) -> Tensor:
         if self._stream is None:
-            return self._decode(z)
+            return self._decode(z, lengths)
         current = torch.cuda.current_stream(z.device)
         self._stream.wait_stream(current)
         with torch.cuda.stream(self._stream):
-            out = self._decode(z)
+            out = self._decode(z, lengths)
         current.wait_stream(self._stream)
         return out
 
-    def _decode(self, z: Tensor) -> Tensor:
+    def samples_of(self, frames):
+        """The samples decoded from `frames` latent frames (an int or a tensor of them)."""
+        for stride, extra in self.up_lengths:
+            frames = frames * stride + extra
+        return frames
+
+    def _decode(self, z: Tensor, lengths: Tensor | None = None) -> Tensor:
         x = z.to(self.dtype).unsqueeze(2).contiguous(memory_format=torch.channels_last)
-        u = self._snake(self.first(x), self.plan[0][0])
+        valid = None if lengths is None else lengths.to(x.device, torch.int32).contiguous()
+        u = self._snake(self.first(x), self.plan[0][0], None, valid)
         for index, up in enumerate(self.ups):
-            u = self._block(index, up(u).contiguous(memory_format=torch.channels_last))
+            if valid is not None:
+                stride, extra = self.up_lengths[index]
+                valid = valid * stride + extra
+            u = self._block(index, up(u).contiguous(memory_format=torch.channels_last), valid)
         return torch.tanh(self.last(u)).squeeze(2)

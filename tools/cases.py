@@ -32,7 +32,12 @@ def cases(which: str = "all") -> list[dict]:
         {"name": "ami120", "path": meeting, "start": 300.0, "dur": 120.0, "mode": "detect"},
         {"name": "ami300", "path": meeting, "start": 200.0, "dur": 300.5, "mode": "detect"},
     ]
+    # every speaker count, at 10 s and at 30 s
+    out += [{"name": f"ami10_k{k}", "path": meeting, "start": 300.0, "dur": 10.0, "mode": k} for k in range(1, 9)]
+    out += [{"name": f"ami30_k{k}", "path": meeting, "start": 300.0, "dur": 30.0, "mode": k} for k in (1, 3, 4, 5, 7, 8)]
     if which == "all":
         return out
+    if which == "speakers":
+        return [case for case in out if "_k" in case["name"] and case["name"] not in ("ami30_k2", "ami30_k6")]
     names = set(which.split(","))
     return [case for case in out if case["name"] in names]

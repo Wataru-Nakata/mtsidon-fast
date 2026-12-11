@@ -136,23 +136,25 @@ def run(args):
         activities = result.activities if args.given == "soft" else (result.activities > 0.5).float()
         return m.restore(wave, 16000, activities=activities).tracks
 
-    for i, wave in enumerate(clean):
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        out = restore(wave, 1)
-        seconds["single"].append(time.perf_counter() - t0)
-        audio["single"] += wave.numel() / 16000
-        tracks["single"].append(out)
-        sources["single"].append([i])
-    for i, j in pairs(items):
-        mixture, _, _ = mix(clean[i], clean[j])
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        out = restore(mixture, 2)
-        seconds["pairs"].append(time.perf_counter() - t0)
-        audio["pairs"] += mixture.numel() / 16000
-        tracks["pairs"].append(out)
-        sources["pairs"].append([i, j])
+    def restore_all(name, waves, speakers):
+        """Each input by a call of its own, or with --batch N: N inputs per separate_batch call."""
+        size = args.batch or 1
+        for a in range(0, len(waves), size):
+            part = waves[a:a + size]
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            if args.batch:
+                outs = [r.tracks for r in m.separate_batch(part, 16000, speakers=speakers)]
+            else:
+                outs = [restore(part[0], speakers)]
+            seconds[name].append(time.perf_counter() - t0)
+            audio[name] += sum(w.numel() for w in part) / 16000
+            tracks[name] += outs
+
+    restore_all("single", clean, 1)
+    sources["single"] = [[i] for i in range(len(clean))]
+    sources["pairs"] = [[i, j] for i, j in pairs(items)]
+    restore_all("pairs", [mix(clean[i], clean[j])[0] for i, j in sources["pairs"]], 2)
     peak = torch.cuda.max_memory_allocated() / 2**30
     del m
     torch.cuda.empty_cache()
@@ -247,6 +249,7 @@ def main():
     parser.add_argument("--given", choices=("soft", "binary"), default=None,
                         help="restore() with the diarizer's activities given, as probabilities or cut at 0.5 "
                              "(the times then include the separate() call that produced them)")
+    parser.add_argument("--batch", type=int, default=None, help="restore this many inputs per separate_batch call")
     parser.add_argument("--clean", action="store_true", help="also score the clean utterances")
     parser.add_argument("--utterances", type=int, default=200)
     parser.add_argument("--summarize", nargs="+", default=None)

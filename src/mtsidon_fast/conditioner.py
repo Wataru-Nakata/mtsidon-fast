@@ -8,6 +8,9 @@ Shapes are rounded up to buckets so that a few graphs serve every input: the num
 `frame_step` and the number of rows to the next of `row_buckets`. The added frames are masked keys (and the
 convolutions are causal), the added rows are dropped, so the valid positions do not change; MT-Sidon's public
 implementation never pads, and the two agree to rounding. With graphs=False nothing is padded.
+
+Rows may also differ in length (`lengths`, and `many` for the rows of several inputs): a shorter row is padded
+with masked frames like any other, so each row's result is the one of that row alone.
 """
 
 from __future__ import annotations
@@ -27,16 +30,16 @@ class Conditioner:
     model: a Hugging Face Wav2Vec2BertModel with MT-Sidon's weights; kernels, readout: mtsidon_fast.modules;
     mean, var: the latent statistics. dtype: the precision of the pass (the result is float32). graphs=False runs
     each call eagerly at its own shape; compile=False leaves the layers uncompiled. Rows are passed
-    `rows_for(frames)` at a time: `row_buckets[-1]` for sequences of at most `long_frames` frames, at most
-    `long_rows` for longer ones (the attention's memory grows with rows * frames^2). A row count between two
-    buckets is passed as the bucket below it and the rest when there are at least `split_frames` frames, where the
-    padding rows would cost more than a second pass (6 rows of 1500 frames: 41.6 ms against 47.2 ms as 8)."""
+    `rows_for(frames)` at a time: for sequences of more than `long_frames` frames at most `long_rows` (the
+    attention's memory grows with rows * frames^2), for shorter ones at least 8 and as many as hold
+    `row_frames` frames in all. A row count between two buckets is padded to the next bucket or passed as
+    several passes, whichever costs less when a pass costs `pass_frames` frames of one row on top of its rows."""
 
     def __init__(self, model: nn.Module, kernels: nn.Module, readout: nn.Module, mean: Tensor, var: Tensor, *,
                  dtype: torch.dtype = torch.float16, device: torch.device | str = "cuda", graphs: bool = True,
                  compile: bool = True, fast_kernels: bool = True, frame_step: int = 25,
-                 row_buckets=(1, 2, 4, 8), long_frames: int = 1500, long_rows: int = 4, max_graphs: int = 24,
-                 split_frames: int = 750):
+                 row_buckets=(1, 2, 4, 8, 16, 32, 64), long_frames: int = 1500, long_rows: int = 4,
+                 row_frames: int = 12000, max_graphs: int = 48, pass_frames: int = 750):
         self.device = torch.device(device)
         self.dtype = dtype
         model = model.eval().requires_grad_(False)
@@ -62,14 +65,37 @@ class Conditioner:
         self.row_buckets = sorted(set(row_buckets))
         self.long_frames, self.long_rows = long_frames, long_rows
         self.max_graphs = max_graphs
-        self.split_frames = split_frames
+        self.row_frames, self.pass_frames = row_frames, pass_frames
         self.width = self.model.config.feature_projection_input_dim
         self._graphs: collections.OrderedDict = collections.OrderedDict()
         self._pool = None
 
     def rows_for(self, frames: int) -> int:
-        """The most rows of `frames` frames passed at once."""
-        return self.row_buckets[-1] if frames <= self.long_frames else min(self.long_rows, self.row_buckets[-1])
+        """The most rows of `frames` frames passed at once: a bucket."""
+        most = self.long_rows if frames > self.long_frames else max(8, self.row_frames // max(frames, 1))
+        return max([size for size in self.row_buckets if size <= most] or self.row_buckets[:1])
+
+    def _parts(self, rows: int, frames: int) -> list[int]:
+        """Row counts of the passes for `rows` rows of `frames` frames (at most a bucket's worth): one pass padded
+        to the next bucket, or the bucket below and the rest, whichever is cheaper."""
+        bucket = next(size for size in self.row_buckets if size >= rows)
+        if bucket == rows:
+            return [rows]
+        below = max(size for size in self.row_buckets if size <= rows)
+        rest = self._parts(rows - below, frames)
+
+        def cost(parts: list[int]) -> int:
+            return sum(self.pass_frames + next(size for size in self.row_buckets if size >= part) * frames
+                       for part in parts)
+
+        return [rows] if cost([rows]) <= cost([below] + rest) else [below] + rest
+
+    @staticmethod
+    def grid(frames: int) -> int:
+        """The padded length of a batch of rows of up to `frames` frames: coarser for longer rows, so that
+        batches of varied inputs meet a limited number of shapes."""
+        step = 25 if frames <= 400 else 50 if frames <= 800 else 100 if frames <= 1600 else 200
+        return step * math.ceil(frames / step)
 
     def _encode(self, hidden: Tensor, mask: Tensor | None) -> Tensor:
         """The encoder layers on [R, T, H]; mask [R, T] (1 for valid frames, the padding at the end) or None.
@@ -131,21 +157,33 @@ class Conditioner:
         return self._graphs[key]
 
     @torch.no_grad()
-    def __call__(self, features: Tensor, target: Tensor, background: Tensor, copy: bool = True) -> Tensor:
+    def __call__(self, features: Tensor, target: Tensor, background: Tensor, copy: bool = True,
+                 lengths=None) -> Tensor:
+        """features [R, T, width], activities [R, T] -> raw latents [R, T, D]. lengths: the valid frames of each
+        row (a sequence of R integers), when rows are padded to T: the frames beyond them are masked, and the
+        result there is not meaningful."""
         rows, frames, _ = features.shape
         if target.shape != (rows, frames) or background.shape != (rows, frames):
             raise ValueError("activities must be [rows, frames] on the features' frames")
+        if lengths is not None:
+            lengths = [int(n) for n in lengths]
         most = self.rows_for(frames)
-        if rows > most:
-            return torch.cat([self(features[a:a + most], target[a:a + most], background[a:a + most])
-                              for a in range(0, rows, most)])
-        bucket, padded = self._bucket(rows, frames)
-        if self.graphs and bucket > rows and padded >= self.split_frames:
-            part = max(size for size in self.row_buckets if size <= rows)
-            return torch.cat([self(features[a:b], target[a:b], background[a:b]) for a, b in ((0, part), (part, rows))])
-        self.flops += conditioner_flops(*self.work, rows, frames)
+        parts, rest = [most] * (rows // most), rows % most
+        if rest:
+            parts += self._parts(rest, frames) if self.graphs else [rest]
+        if len(parts) > 1:
+            bounds = [(sum(parts[:i]), sum(parts[:i + 1])) for i in range(len(parts))]
+            return torch.cat([self(features[a:b], target[a:b], background[a:b],
+                                   lengths=None if lengths is None else lengths[a:b]) for a, b in bounds])
+        self.flops += conditioner_flops(*self.work, rows, frames) if lengths is None else \
+            sum(conditioner_flops(*self.work, 1, n) for n in lengths)
+        valid = None
+        if lengths is not None:
+            valid = (torch.arange(frames, device=self.device)[None, :]
+                     < torch.tensor(lengths, device=self.device)[:, None]).long()
         if not self.graphs:
-            return self._forward(features, target, background, None)
+            return self._forward(features, target, background, valid)
+        bucket, padded = self._bucket(rows, frames)
         graph, buffers, output = self._entry(bucket, padded)
         static_features, static_target, static_background, mask = buffers
         static_features[:rows, :frames].copy_(features)
@@ -161,6 +199,40 @@ class Conditioner:
             static_background[rows:].zero_()
         mask.fill_(1)  # unused rows: whole sequences, so that no row has an empty key set
         mask[:rows, frames:].zero_()
+        if valid is not None:
+            mask[:rows, :frames].copy_(valid)
         graph.replay()
         output = output[:rows, :frames]
         return output.clone() if copy else output
+
+    @torch.no_grad()
+    def many(self, features: list[Tensor], rows: list[tuple[int, Tensor, Tensor]], slack: int = 50) -> list[Tensor]:
+        """The rows of several inputs. features: per input [T, width]; rows: (input, target [T], background [T]),
+        T that input's frames -> per row, raw latents [T, D]. Rows are taken longest first and passed together,
+        `rows_for` at a time, while they are at most `slack` frames or a fifth shorter than the pass (`grid` of
+        its longest row); the shorter ones are padded and masked."""
+        order = sorted(range(len(rows)), key=lambda r: -features[rows[r][0]].size(0))
+        out: list = [None] * len(rows)
+        start = 0
+        while start < len(order):
+            padded = self.grid(features[rows[order[start]][0]].size(0))
+            most = self.rows_for(padded)
+            stop = start + 1
+            while (stop < len(order) and stop - start < most
+                   and padded - features[rows[order[stop]][0]].size(0) <= max(slack, padded // 5)):
+                stop += 1
+            batch = order[start:stop]
+            x = torch.zeros(len(batch), padded, self.width, device=self.device)
+            target = torch.zeros(len(batch), padded, device=self.device)
+            background = torch.zeros(len(batch), padded, device=self.device)
+            lengths = []
+            for i, r in enumerate(batch):
+                source, t, b = rows[r]
+                n = features[source].size(0)
+                x[i, :n], target[i, :n], background[i, :n] = features[source], t, b
+                lengths.append(n)
+            latents = self(x, target, background, lengths=lengths)
+            for i, r in enumerate(batch):
+                out[r] = latents[i, :lengths[i]]
+            start = stop
+        return out

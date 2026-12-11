@@ -1,5 +1,6 @@
 """Public API: `MTSidon.from_pretrained(...)`, then `separate(audio)` (the built-in diarizer finds the speakers)
-or `restore(audio, activities=...)` (the diarization is given)."""
+or `restore(audio, activities=...)` (the diarization is given). `separate_batch` and `restore_batch` take several
+inputs in one call and pass their speakers through the networks together."""
 
 from __future__ import annotations
 
@@ -202,6 +203,32 @@ class MTSidon:
             return waves[:, :samples]
         return torch.nn.functional.pad(waves, (0, samples - waves.size(-1)))
 
+    def _restore_many(self, items: list[tuple[Tensor, Tensor, Tensor]]) -> list[Tensor]:
+        """_restore_once for several inputs, each (wave [N], target [K, T], background [K, T]): the rows of all
+        of them through the conditioner and the decoder together, in passes of rows of similar length."""
+        if not self.conditioner.graphs:  # nothing is padded without graphs: one input at a time
+            return [self._restore_once(*item) for item in items]
+        with self._stage("features"):
+            features = [input_features(wave[None])[0] for wave, _, _ in items]
+        rows = [(i, t, b) for i, (_, target, background) in enumerate(items) for t, b in zip(target, background)]
+        if not rows:
+            return [torch.zeros(0, wave.numel(), device=self.device) for wave, _, _ in items]
+        with self._stage("conditioner"):
+            latents = self.conditioner.many(features, rows)
+            self._finite(torch.stack([latent.sum() for latent in latents]))
+        with self._stage("decoder"):
+            waves = self.decoder.many(latents)
+        out, at = [], 0
+        for wave, target, _ in items:
+            samples, count = wave.numel(), target.size(0)
+            tracks = torch.zeros(count, samples, device=self.device)
+            for k in range(count):
+                keep = waves[at + k][:samples]
+                tracks[k, :keep.numel()] = keep
+            at += count
+            out.append(tracks)
+        return out
+
     # ---- windows: longer inputs ----
 
     @torch.no_grad()
@@ -291,7 +318,64 @@ class MTSidon:
             tracks = self.decoder(torch.stack(joined))
         return dict(zip(keys, tracks))
 
-    # ---- the two entry points ----
+    # ---- the entry points ----
+
+    def _select(self, probabilities: Tensor, samples: int, speakers: int | None):
+        """The rows of a one-pass input from the diarizer's probabilities: (target, background, channels, whether
+        nobody was detected). separate() documents the rule."""
+        frames = frames_of(samples)
+        if speakers:
+            return (*act.top_activity(probabilities, speakers, frames), False)
+        target, background, channels = act.detected_activity(probabilities, frames, limit=self.max_speakers)
+        if channels.numel():
+            return target, background, channels, False
+        return (*act.most_active(probabilities, frames), True)
+
+    @staticmethod
+    def _each(value, count: int, name: str) -> list:
+        """A per-input argument: one value for every input, or a list with one per input."""
+        if isinstance(value, (list, tuple)):
+            if len(value) != count:
+                raise ValueError(f"{name} must have one entry per input")
+            return list(value)
+        return [value] * count
+
+    @torch.no_grad()
+    def separate_batch(self, audios, sample_rates=None, speakers=None) -> list[Result]:
+        """separate() for several inputs: a list of Results, one per input, in order.
+
+        audios: a list of files or sample arrays; sample_rates and speakers: one value for all, or a list with one
+        per input. The inputs of at most 120 s are diarized together and their speakers restored together, in
+        passes of rows of similar length, so many short inputs cost much less than as many calls. Each result is
+        the one separate() gives for that input alone, to the rounding of the pass (in float32 the two agree to
+        about 1e-3 of the signal; the selected speakers are the same unless a probability lies within rounding
+        of the detection rule). Longer inputs are restored one at a time, as separate() does."""
+        count = len(audios)
+        rates, known = self._each(sample_rates, count, "sample_rates"), self._each(speakers, count, "speakers")
+        if any(k is not None and k < 1 for k in known):
+            raise ValueError("speakers must be positive")
+        with self._stage("prepare"):
+            waves = [self._prepare(audio, rate) for audio, rate in zip(audios, rates)]
+        results: list = [None] * count
+        short = [i for i, wave in enumerate(waves) if wave.numel() <= MAX_SECONDS * SR]
+        for i in set(range(count)) - set(short):
+            results[i] = self.separate(audios[i], rates[i], known[i])
+        if not short:
+            return results
+        with self._stage("diarizer"):
+            if self.conditioner.graphs:
+                probabilities = self.diarizer.offline_many([waves[i] for i in short])
+            else:
+                probabilities = [self.diarizer.offline(waves[i]) for i in short]
+        with self._stage("activities"):
+            chosen = [self._select(p, waves[i].numel(), known[i]) for i, p in zip(short, probabilities)]
+        tracks = self._restore_many([(waves[i], target, background)
+                                     for i, (target, background, _, _) in zip(short, chosen)])
+        with self._stage("output"):
+            for i, p, (target, _, channels, nobody), track in zip(short, probabilities, chosen, tracks):
+                results[i] = Result(self._out(track), SR, channels.tolist(), p.to(self.output_device),
+                                    target.to(self.output_device), nobody)
+        return results
 
     @torch.no_grad()
     def separate(self, audio, sample_rate: int | None = None, speakers: int | None = None) -> Result:
@@ -310,17 +394,8 @@ class MTSidon:
         if wave.numel() <= MAX_SECONDS * SR:
             with self._stage("diarizer"):
                 probabilities = self.diarizer.offline(wave)
-            frames = frames_of(wave.numel())
-            nobody = False
             with self._stage("activities"):
-                if speakers:
-                    target, background, channels = act.top_activity(probabilities, speakers, frames)
-                else:
-                    target, background, channels = act.detected_activity(probabilities, frames,
-                                                                         limit=self.max_speakers)
-                    if channels.numel() == 0:
-                        nobody = True
-                        target, background, channels = act.most_active(probabilities, frames)
+                target, background, channels, nobody = self._select(probabilities, wave.numel(), speakers)
             tracks = self._restore_once(wave, target, background)
             with self._stage("output"):
                 return Result(self._out(tracks), SR, channels.tolist(),
@@ -349,21 +424,8 @@ class MTSidon:
                 torch.zeros(0, wave.numel(), device=self.device)
             return Result(self._out(stacked), SR, channels, probabilities.to(self.output_device))
 
-    @torch.no_grad()
-    def restore(self, audio, sample_rate: int | None = None, activities=None, *, frame_seconds: float = HOP / SR,
-                segments=None, speakers: list | None = None, others=None) -> Result:
-        """Restore speakers whose activity is given; the built-in diarizer is not used (nor loaded).
-
-        Give either activities, [K, t] values in [0, 1] (numpy or torch; binary or soft) with one row per speaker
-        and one column every frame_seconds (20 ms by default, the model's frames; 10 ms and other periods are
-        converted), or segments, an iterable of (start seconds, end seconds, speaker label), e.g.
-        mtsidon_fast.read_rttm(path), with speakers optionally choosing and ordering the labels to restore. Every
-        given speaker is restored, one row each; a speaker's background is the maximum over the other given
-        speakers and over `others` ([M, t] activities of speakers that are present but not to be restored).
-
-        Inputs of at most 120 s take one pass. Longer inputs are restored in 30 s windows: a speaker is restored
-        in the windows where its activity exceeds 0.5 somewhere and is silent elsewhere (the result is cut to whole
-        20 ms frames)."""
+    def _given(self, audio, sample_rate, activities, frame_seconds, segments, speakers, others):
+        """restore()'s arguments -> (wave, target [K, T], background [K, T], labels, whether it is a long input)."""
         wave = self._prepare(audio, sample_rate)
         long = wave.numel() > MAX_SECONDS * SR
         if long:
@@ -381,6 +443,26 @@ class MTSidon:
         rest = None if others is None else \
             act.to_frames(torch.as_tensor(others, device=self.device), frame_seconds, frames)
         background = act.backgrounds(target, rest)
+        return wave, target, background, labels, long
+
+    @torch.no_grad()
+    def restore(self, audio, sample_rate: int | None = None, activities=None, *, frame_seconds: float = HOP / SR,
+                segments=None, speakers: list | None = None, others=None) -> Result:
+        """Restore speakers whose activity is given; the built-in diarizer is not used (nor loaded).
+
+        Give either activities, [K, t] values in [0, 1] (numpy or torch; binary or soft) with one row per speaker
+        and one column every frame_seconds (20 ms by default, the model's frames; 10 ms and other periods are
+        converted), or segments, an iterable of (start seconds, end seconds, speaker label), e.g.
+        mtsidon_fast.read_rttm(path), with speakers optionally choosing and ordering the labels to restore. Every
+        given speaker is restored, one row each; a speaker's background is the maximum over the other given
+        speakers and over `others` ([M, t] activities of speakers that are present but not to be restored).
+
+        Inputs of at most 120 s take one pass. Longer inputs are restored in 30 s windows: a speaker is restored
+        in the windows where its activity exceeds 0.5 somewhere and is silent elsewhere (the result is cut to whole
+        20 ms frames)."""
+        wave, target, background, labels, long = self._given(audio, sample_rate, activities, frame_seconds,
+                                                             segments, speakers, others)
+        frames = target.size(1)
         if not long:
             tracks = self._restore_once(wave, target, background)
             return Result(self._out(tracks), SR, labels, None, target.to(self.output_device))
@@ -402,3 +484,40 @@ class MTSidon:
                 out.append(silent)
         stacked = torch.stack(out) if out else torch.zeros(0, wave.numel(), device=self.device)
         return Result(self._out(stacked), SR, labels, None, target.to(self.output_device))
+
+    @torch.no_grad()
+    def restore_batch(self, audios, sample_rates=None, activities=None, *, frame_seconds: float = HOP / SR,
+                      segments=None, speakers=None, others=None) -> list[Result]:
+        """restore() for several inputs: a list of Results, one per input, in order.
+
+        audios: a list of files or sample arrays. activities or segments: a list with one entry per input, each as
+        restore() takes it. sample_rates: one value for all or a list; speakers and others: None, or a list with
+        one entry per input (an entry may be None). The inputs of at most 120 s are restored together, as
+        separate_batch does; longer ones one at a time."""
+        count = len(audios)
+        if (activities is None) == (segments is None):
+            raise ValueError("give either activities or segments")
+        for name, value in (("activities", activities), ("segments", segments), ("speakers", speakers),
+                            ("others", others)):
+            if value is not None and len(value) != count:
+                raise ValueError(f"{name} must have one entry per input")
+        rates = self._each(sample_rates, count, "sample_rates")
+
+        def entry(value, i):
+            return None if value is None else value[i]
+
+        results: list = [None] * count
+        short = []
+        for i, audio in enumerate(audios):
+            given = self._given(audio, rates[i], entry(activities, i), frame_seconds, entry(segments, i),
+                                entry(speakers, i), entry(others, i))
+            if given[4]:
+                results[i] = self.restore(audio, rates[i], entry(activities, i), frame_seconds=frame_seconds,
+                                          segments=entry(segments, i), speakers=entry(speakers, i),
+                                          others=entry(others, i))
+            else:
+                short.append((i, given))
+        tracks = self._restore_many([(wave, target, background) for _, (wave, target, background, _, _) in short])
+        for (i, (_, target, _, labels, _)), track in zip(short, tracks):
+            results[i] = Result(self._out(track), SR, labels, None, target.to(self.output_device))
+        return results

@@ -104,6 +104,7 @@ class TrtConv(nn.Module):
         self.context = self.engine.create_execution_context(trt.ExecutionContextAllocationStrategy.USER_MANAGED)
         self.context.set_device_memory(self.scratch.data_ptr(), self.scratch.numel())
         self._shape = None
+        self.fallbacks = 0  # calls outside the profile, passed to the fallback module
 
     def out_length(self, length: int) -> int:
         if self.transposed:
@@ -118,6 +119,7 @@ class TrtConv(nn.Module):
         batch, _, _, length = x.shape
         if (not self.rows[0] <= batch <= self.rows[2] or not self.length[0] <= length <= self.length[2]
                 or x.dtype != torch.float16):
+            self.fallbacks += 1
             return self.fallback(x)
         if not x.is_contiguous(memory_format=torch.channels_last):
             x = x.contiguous(memory_format=torch.channels_last)

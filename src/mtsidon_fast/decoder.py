@@ -5,6 +5,11 @@ decoded in pieces of `chunk` frames with `context` frames on both sides where th
 joined: every sample is the one a single decode of the whole latent gives (to rounding), whatever the length.
 Pieces of equal length are decoded together, `max_rows` at a time.
 
+`many` decodes latents of different lengths. With the fused backend, pieces of similar length are decoded
+together, the shorter ones padded: the decoder then keeps zeros beyond each row's end at every layer
+(mtsidon_fast.fused), which is what a convolution sees at the end of a sequence, so a row's samples are those of
+the row decoded alone.
+
 backend "fused" (the default): PyTorch convolutions in half precision with one fused Triton kernel per Snake
 activation (mtsidon_fast.fused). backend "trt": a TensorRT engine (float16 by default) with dynamic batch and
 length, built on first use and cached under checkpoint.cache_dir(). backend "torch": the PyTorch modules, in
@@ -66,6 +71,7 @@ def export_onnx(decoder: Decoder, path: Path, options: BuildOptions) -> None:
 class WaveDecoder:
     def __init__(self, decoder: Decoder, *, backend: str = "fused", dtype: str | None = None,
                  chunk: int | None = None, context: int = 16, max_rows: int = 8, budget: int = 3200,
+                 slack: int = 256,
                  cache: Path | None = None, tag: str = "decoder", rebuild: bool = False,
                  engines: bool = True, engine_blocks: tuple[int, ...] | None = None):
         """backend "fused" (mtsidon_fast.fused; float16 by default), "trt" (one TensorRT engine of the whole
@@ -92,6 +98,7 @@ class WaveDecoder:
         # The most frames decoded at once, over all rows: the time per frame does not improve beyond about 3,000
         # (1 x 3,064: 4.26 us, 2 x 3,064: 4.28, 4 x 782: 4.43, 8 x 766: 4.35), and the memory grows with it.
         self.budget = max(budget, chunk + 2 * context)
+        self.slack = slack  # many(): pieces up to this many frames shorter are padded into a decode
         self.latent = decoder.model[0].in_channels
         self.per_frame = decoder_per_frame(decoder)  # multiply-adds per latent frame (flops.py)
         self.flops = 0  # of the calls so far
@@ -160,3 +167,40 @@ class WaveDecoder:
                     keep = row[(a - lo) * HOP:(a - lo + min(chunk, frames - a)) * HOP]
                     out[k, a * HOP:a * HOP + keep.numel()] = keep
         return out
+
+    @torch.no_grad()
+    def many(self, latents: list[Tensor]) -> list[Tensor]:
+        """Raw latents [T, D] of different lengths -> per latent [480 T] float32: what __call__ gives for each."""
+        device = latents[0].device if latents else None
+        outs = [torch.zeros(z.size(0) * HOP, device=device) for z in latents]
+        jobs = []  # (frames of the piece, latent, first kept frame, first frame, end, kept frames)
+        for k, z in enumerate(latents):
+            frames = z.size(0)
+            self.flops += 2 * frames * self.per_frame
+            chunk = frames if frames <= self.chunk + 2 * self.context else self.chunk
+            for a in range(0, frames, chunk):
+                lo, hi = max(0, a - self.context), min(frames, a + chunk + self.context)
+                jobs.append((hi - lo, k, a, lo, hi, min(chunk, frames - a)))
+        jobs.sort(key=lambda job: -job[0])
+        slack = self.slack if self.backend == "fused" else 0
+        start = 0
+        while start < len(jobs):
+            longest = jobs[start][0]
+            most = max(1, min(self.max_rows, self.budget // longest))
+            stop = start + 1
+            while stop < len(jobs) and stop - start < most and longest - jobs[stop][0] <= slack:
+                stop += 1
+            batch = jobs[start:stop]
+            z = torch.zeros(len(batch), self.latent, longest, device=device)
+            for row, (length, k, _, lo, hi, _) in enumerate(batch):
+                z[row, :, :length] = latents[k][lo:hi].float().T
+            if batch[-1][0] < longest:  # ragged: the fused decoder keeps each row's end
+                lengths = torch.tensor([job[0] for job in batch], dtype=torch.int32, device=device)
+                waves = self.module(z.to(self.dtype), lengths)[:, 0].float()
+            else:
+                waves = self._decode(z)
+            for wave, (length, k, a, lo, _, kept) in zip(waves, batch):
+                keep = wave[:self.decoder.samples_of(length)][(a - lo) * HOP:(a - lo + kept) * HOP]
+                outs[k][a * HOP:a * HOP + keep.numel()] = keep
+            start = stop
+        return outs

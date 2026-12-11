@@ -185,7 +185,10 @@ def main():
         report["cases"][case["name"]] = entry
         print(case["name"], json.dumps(entry))
     report["peak_memory_gb"] = torch.cuda.max_memory_allocated() / 2**30
-    (args.out / "times.json").write_text(json.dumps(report, indent=1))
+    times = args.out / "times.json"
+    if times.exists() and args.cases != "all":  # a dump of some cases adds to the earlier ones
+        report["cases"] = {**json.loads(times.read_text())["cases"], **report["cases"]}
+    times.write_text(json.dumps(report, indent=1))
     print("REFERENCE DUMP DONE")
 
 
