@@ -19,7 +19,7 @@ that reproduces that implementation to rounding.
 | 3 s | 1 | 44.8 ms | 7.6 ms | 5.9 | 395 | 4.7 % |
 | 10 s | 1 | 65.5 ms | 9.2 ms | 7.1 | 1090 | 13.2 % |
 | 30 s | 2 | 302 ms | 30.0 ms | 10.1 | 1000 | 25.3 % |
-| 30 s | 6 (`speakers=6`) | 889 ms | 93.7 ms | 9.5 | 320 | 24.3 % |
+| 30 s | 6 (`speakers=6`) | 889 ms | 83.0 ms | 10.7 | 361 | 27.4 % |
 | 60 s | 2 | 644 ms | 60.6 ms | 10.6 | 990 | 26.5 % |
 | 120 s | 4 | 2923 ms | 252 ms | 11.6 | 477 | 28.3 % |
 | 300 s (30 s windows) | 4 | 4913 ms | 451 ms | 10.9 | 666 | 24.7 % |
@@ -94,7 +94,8 @@ the decoder take about half of the time each.
 kernels for the relative-position attention and the causal depthwise convolution. Each layer compiled with
 `torch.compile`. The whole pass (feature projection, speaker kernels, 24 layers, readout) captured once per input
 shape as a CUDA graph and replayed. Shapes are rounded up to buckets (25 frames; 1, 2, 4 or 8 rows) and the
-padding is masked, so a few graphs serve every input and the valid positions do not change.
+padding is masked, so a few graphs serve every input and the valid positions do not change. From 15 s on, a row
+count between two buckets is passed as two passes instead (6 rows as 4 and 2: 41.6 against 47.2 ms at 30 s).
 
 **Decoder.** The decoder is a stack of convolutions and Snake activations, `x + sin(αx)² / α`. At 24 kHz a Snake is
 several elementwise passes over hundreds of megabytes: in a TensorRT engine of the whole decoder, 23 of 32 ms are
@@ -178,6 +179,9 @@ Why it stops there, on this GPU:
   in two runs on the same shape *without* the relative-position term this model needs. w2v-bert-fast's decomposition into two
   causal FlashAttention passes and a band was measured too: 165 ms for the pass instead of 122. In the kernel, the
   exponential is 22 % of the time, and a polynomial for it was slower (3.55 against 2.62 ms).
+- **The two networks do not overlap.** The conditioner pass and a decode launched at once on two streams take
+  248 ms where one after the other takes 246, and a pipeline over the speakers 249 to 252 ms
+  (`tools/probe_overlap.py`): each already fills the GPU.
 - **What is not arithmetic.** The Snakes and sums of the decoder take about 27 ms, and the normalizations,
   activations and depthwise convolutions of the conditioner about 18 ms. The decoder's kernels move memory at 87 %
   of a copy's rate, and the kernels `torch.compile` generates for the same passes are slower (0.45 and 0.60 ms
