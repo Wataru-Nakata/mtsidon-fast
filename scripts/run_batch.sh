@@ -1,7 +1,7 @@
 #!/bin/bash
 # The batch calls (separate_batch / restore_batch): tests, agreement with the single calls in float32, timings
 # for every speaker count, and word error rate through the batch path.
-#   bash scripts/run_batch.sh [steps, default: tests check bench quality; also long, stress, bench_keep]
+#   bash scripts/run_batch.sh [steps, default: tests check bench quality; also long, stress, bench_keep, corpus]
 # Needs PY (the command that runs the environment's python: several words, so it is not quoted) and OUT.
 set -uo pipefail
 steps=("$@"); [[ ${#steps[@]} -gt 0 ]] || steps=(tests check bench quality)
@@ -30,6 +30,13 @@ for step in "${steps[@]}"; do
             done
             $PY tools/quality.py --out "$OUT" --scratch "$scratch" --summarize fast batch16 batch64 || status=1
             rm -rf "$scratch" ;;
+        corpus)  # a corpus in its order: the cost before shapes have repeated
+            for run in "single" "batch16 --batch 16" "batch64 --batch 64" "batch16_stages --batch 16 --stages" \
+                       "single_stages --stages"; do
+                # shellcheck disable=SC2086
+                $PY tools/bench_corpus.py --out "$OUT" --name $run 2>&1 | grep "^{\|CORPUS DONE\|Error" | cut -c1-600 \
+                    || { status=1; echo "$(date -Is) corpus $run failed"; }
+            done ;;
         *) echo "unknown step $step"; status=1 ;;
     esac
 done
