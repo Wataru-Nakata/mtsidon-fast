@@ -78,13 +78,14 @@ What the calls do:
   detected the most active channel is restored. With `speakers=N` the N most active channels are restored. These are
   the rules of the public implementation.
 - **`separate`**, longer inputs: one streaming diarizer pass over the recording, then 30 s windows, each restoring
-  the speakers detected in it. A diarizer channel names one speaker over the whole recording: the streaming
-  pass keeps a cache of each speaker's frames. This was measured on two hours made of one AMI meeting repeated,
-  where a channel's activity in each repetition should be its activity in the first. For one meeting (7
-  repetitions, four speakers) every channel overlapped its first repetition by 0.90 to 0.98. For another (9
-  repetitions) two channels did by 0.93 to 0.98 and a third by 0.63 to 0.77, and a fourth speaker got a channel
-  only from the second repetition on, the same one in every repetition after. No channel changed its speaker.
-  The two hours took 12.5 and 13.0 s.
+  the speakers detected in it. A diarizer channel is meant to name one speaker over the whole recording: the
+  streaming pass keeps a cache of each speaker's frames. This was measured on two hours made of one AMI meeting
+  repeated, where a channel's activity in each repetition should be its activity in the first. For one meeting
+  (7 repetitions, four speakers) every channel overlapped its first repetition by 0.90 to 0.98. For another (9
+  repetitions) two channels did by 0.93 to 0.98 and the third by 0.63 to 0.77: the third and fourth channels
+  hold 1.4 and 0.5 minutes of speech in the first repetition and about 1.0 and 0.9 in each later one, so part of
+  what the fourth channel holds later was on the third at first. From the second repetition on the assignment
+  did not change, and no channel took over another's speaker. The two hours took 12.5 and 13.0 s.
 - **`restore`**: every given speaker is restored. A speaker's background is the maximum over the other given
   speakers, and over `others=` (speakers that are present but not wanted). Inputs longer than 120 s are restored
   in 30 s windows, a speaker in the windows where it is active.
@@ -102,7 +103,7 @@ inputs, one per speaker, go through the conditioner and the decoder in passes of
 shorter ones padded and their padding masked. Which rows share a pass is chosen by cost: a pass has a fixed cost,
 and padding costs what it adds.
 
-<!-- tools/bench_batch.py (scripts/run_batch.sh bench), the job alone on its node -->
+<!-- tools/bench_batch.py (scripts/run_batch.sh bench), with no other job of the same user on the node -->
 | speakers per input (`speakers=N`) | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---|---|---|---|---|---|---|---|
 | **16 inputs of 3 to 10 s** | | | | | | | | |
@@ -138,7 +139,7 @@ single call gave it.
 the shapes it meets: 1000 LibriSpeech utterances of 4 to 18 s (8373 s of audio, one speaker each, speakers
 detected), in the corpus's order, engines already built.
 
-<!-- tools/bench_corpus.py (scripts/run_batch.sh corpus), the job alone on its node -->
+<!-- tools/bench_corpus.py (scripts/run_batch.sh corpus), with no other job of the same user on the node -->
 | | all 1000 | the first 200 | the last 200, per input |
 |---|---|---|---|
 | one call per input | 18.1 s | 9.0 s | 10.9 ms |
@@ -153,8 +154,8 @@ which is the difference between the two runs at 16 per call. Sorting the corpus 
 batches lowers the total, because neighbours then share shapes and the first calls meet few of them. After 800
 inputs the batch calls run at 1000 to 1120 times real time, single calls at 760 to 780.
 
-**Agreement with the single calls.** With the three networks in float32 (graphs, engines and batching as in the
-default mode), on 12 inputs of 3 to 30 s: the same speakers, the diarizer's probabilities within 4e-7, and
+**Agreement with the single calls.** With the three networks in float32 and without `torch.compile` (graphs,
+engines and batching as in the default mode), on 12 inputs of 3 to 30 s: the same speakers, the diarizer's probabilities within 4e-7, and
 waveforms at 83 dB or more (a median of 92 to 93 dB). In the default mode a batch result is a median of 35 dB from the
 single call's, as far as the default mode is from exact mode: half precision rounds differently in a pass of
 another shape. On the 200 utterances and 200 mixtures of [Accuracy](#accuracy), through `separate_batch`: 1.69 % and
@@ -282,12 +283,12 @@ cost of a call (about 7 ms), not arithmetic.
 
 **Exact mode** (`--exact`, or `dtype="float32", decoder_backend="torch", diarizer_backend="torch", graphs=False,
 compile=False, fast_kernels=False`) performs the public implementation's computation. Against that implementation
-on 12 inputs (3 s to 300 s, 1 to 6 speakers, 16 and 44.1 kHz, detected, counted and given speakers): the same
-speakers in the same order, equal activities, the diarizer's probabilities equal (within 1e-4 in the streaming
-pass, no frame on the other side of 0.5), latents at 133 to 148 dB, waveforms at 73 to 101 dB.
+on 26 cases (3 s to 300 s, 1 to 8 speakers, 16 and 44.1 kHz, detected, counted and given speakers): the same
+speakers in the same order, equal activities, the diarizer's probabilities equal (within 2e-4 in the streaming
+pass, no frame on the other side of 0.5), latents at 125 to 148 dB, waveforms at 73 to 101 dB.
 
 **Default mode**, against the public implementation on the same inputs: the same speakers and equal activities,
-latents at 43 to 59 dB, waveforms at 25 to 39 dB. The decoder turns a latent difference into a waveform difference
+latents at 42 to 59 dB, waveforms at 25 to 39 dB. The decoder turns a latent difference into a waveform difference
 about 20 dB larger, so what the difference does to the result was measured on speech: 200 utterances of LibriSpeech
 test-clean restored as one speaker, and 200 mixtures of two of them restored as two, transcribed with Whisper
 large-v3, speaker similarity by WavLM-SV against the clean utterance.
