@@ -197,3 +197,31 @@ def test_phased_convolution(length):
         assert (out - reference).abs().max() < 1e-5
         last = torch.nn.Conv2d(16, 1, (1, 7), padding=(0, 3)).cuda().to(memory_format=torch.channels_last)
         assert (_Last(last)(x) - last(x)).abs().max() < 1e-5
+
+
+AMI = os.environ.get("MTSIDON_FAST_AMI")
+
+
+@pytest.mark.skipif(not (MODEL and AMI), reason="needs MTSIDON_FAST_MODEL and MTSIDON_FAST_AMI")
+def test_streaming_diarizer_gets_the_resampled_waveform():
+    """Long recordings of different content, one after the other: the streaming pass must see each one's own
+    16 kHz waveform. It runs on a CUDA stream of its own, and once read the buffer before the resampling had
+    written it; calls that repeat one input cannot show that, since the buffer then still holds the same audio."""
+    import soundfile as sf
+
+    from mtsidon_fast import MTSidon
+    from mtsidon_fast.audio import FEATURE_RATE, SR, prepare, resample, scale_peak
+
+    wave, rate = sf.read(os.path.join(AMI, "ES2004a.Mix-Headset.wav"), dtype="float32", always_2d=True)
+    meeting = torch.from_numpy(wave.mean(1))
+    half = meeting.numel() // 2
+    m = MTSidon.from_pretrained(MODEL, diarizer=os.environ.get("MTSIDON_FAST_DIARIZER", "nvidia/Nemotron-3-Diarization"))
+    d = m.diarizer
+    for recording in (meeting.repeat(2), torch.cat([meeting[half:], meeting[:half]]).repeat(2), meeting.repeat(2)):
+        prepared = prepare(recording, rate, m.device)
+        prepared = prepared[:prepared.numel() // 480 * 480]
+        got = d.streaming(prepared)
+        wave16 = scale_peak(resample(prepared.float(), SR, FEATURE_RATE))
+        torch.cuda.synchronize()
+        reference = torch.from_numpy(d._streamer().probabilities(wave16.cpu())).to(got.device)
+        assert float((got - reference).abs().max()) < 1e-3

@@ -22,6 +22,9 @@ OFFLINE_FRAMES = 1504  # encoder frames (80 ms) of the longest offline input, 12
 BATCH_ROWS = 16  # offline_many: the most inputs in one encoder pass
 BATCH_FRAMES = 8192  # and the most encoder frames in it, padding included
 ROW_BUCKETS = (1, 2, 4, 8, 16)  # an encoder pass is padded to one of these row counts
+# ... and a pass of several inputs to one of these lengths: a shape's first pass costs TensorRT far more than the
+# padding does, and a corpus must not meet new shapes for long
+BATCH_GRID = (32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, OFFLINE_FRAMES)
 
 
 def grid(frames: int) -> int:
@@ -29,6 +32,11 @@ def grid(frames: int) -> int:
     limited set of lengths, so that the shapes of earlier inputs come back."""
     step = 16 if frames <= 256 else 32 if frames <= 512 else 64 if frames <= 1024 else 128
     return min(OFFLINE_FRAMES, step * -(-frames // step))
+
+
+def batch_grid(frames: int) -> int:
+    """grid() for a pass of several inputs: BATCH_GRID."""
+    return next(length for length in BATCH_GRID if length >= frames)
 
 
 class Diarizer:
@@ -48,9 +56,6 @@ class Diarizer:
         self._offline = None
         self._batched = None
         self._streaming = None
-        self.context_after = 2
-        self._shapes: set = set()
-        self._shapes_seen: dict = {}
 
     @property
     def tag(self) -> str:
@@ -79,30 +84,22 @@ class Diarizer:
             raise ValueError("the offline pass takes inputs of at most 120 s")
         return pre
 
-    def _run(self, encoder, pres: list[Tensor]) -> list[Tensor]:
+    def _run(self, encoder, pres: list[Tensor], lengths_grid=grid) -> list[Tensor]:
         """The engine on pre-encoded inputs [1, t, d] in one pass -> per input, probabilities [t10, n_spk].
 
-        The inputs are padded to grid() of the longest and to a row count of ROW_BUCKETS, the padding masked, and
+        The inputs are padded to `lengths_grid` of the longest and to a row count of ROW_BUCKETS, the padding masked, and
         the pass runs through an execution context kept for that shape: TensorRT spends several milliseconds on
         a context whose input shape changed, more than the pass itself takes, and inputs rarely repeat a length.
-        A shape gets its context at its `context_after`-th pass: making one costs many passes, and a corpus has
-        shapes that come once. Until then it runs on the context all such shapes share.
         (`contexts` and `graph_mode` are how nemotron_diar_trt's TrtEncoder gives a CUDA graph a context of its
         own; here they give one to a shape.)"""
         frames = [pre.size(1) for pre in pres]
         rows = next(size for size in ROW_BUCKETS if size >= len(pres))
-        seq = pres[0].new_zeros(rows, grid(max(frames)), pres[0].size(2))
+        seq = pres[0].new_zeros(rows, lengths_grid(max(frames)), pres[0].size(2))
         for row, pre in enumerate(pres):
             seq[row, :pre.size(1)] = pre[0]
         lengths = torch.full((rows,), seq.size(1), dtype=torch.int32, device=seq.device)  # unused rows: whole
         lengths[:len(pres)] = torch.tensor(frames, dtype=torch.int32, device=seq.device)
-        key = (id(encoder), *seq.shape[:2])
-        if key not in self._shapes and self._shapes_seen.get(key, 0) + 1 < self.context_after:
-            self._shapes_seen[key] = self._shapes_seen.get(key, 0) + 1
-        else:
-            self._shapes.add(key)
-            self._shapes_seen.pop(key, None)
-            encoder.graph_mode = tuple(seq.shape[:2])  # the grid allows about 40 lengths: every context is kept
+        encoder.graph_mode = tuple(seq.shape[:2])  # few lengths and row counts: every context is kept
         try:
             probabilities = encoder(seq, lengths)
         finally:
@@ -132,25 +129,24 @@ class Diarizer:
 
     @torch.no_grad()
     def offline_many(self, waves: list[Tensor]) -> list[Tensor]:
-        """offline() for several inputs: each input's front end alone, then the encoder on inputs of similar
-        length together (a quarter shorter than the pass at most), the shorter ones padded and their padding
-        masked. With backend "trt" this uses an engine of its own (up to 16 inputs), built on first use."""
+        """offline() for several inputs: each input's front end alone, then the encoder on the inputs together,
+        longest first, 16 to a pass (fewer when they are long), the shorter ones padded and their padding masked.
+        With backend "trt" this uses an engine of its own, built on first use, and shapes from a short list
+        (BATCH_GRID): row counts and lengths that the next call brings again."""
         pres = [self._pre_encode(wave) for wave in waves]
         order = sorted(range(len(pres)), key=lambda i: -pres[i].size(1))
         out: list = [None] * len(pres)
         upsample = self.model.cfg.upsample
         start = 0
         while start < len(order):
-            longest = grid(pres[order[start]].size(1))
-            most = max(1, min(BATCH_ROWS, BATCH_FRAMES // longest))
-            stop = start + 1
-            while (stop < len(order) and stop - start < most
-                   and longest - pres[order[stop]].size(1) <= max(32, longest // 4)):
-                stop += 1
+            longest = batch_grid(pres[order[start]].size(1))
+            most = max(size for size in ROW_BUCKETS if size <= max(1, min(BATCH_ROWS, BATCH_FRAMES // longest)))
+            stop = min(len(order), start + most)
             batch = order[start:stop]
-            if self.backend == "trt":
-                results = self._run(self._batched_encoder() if len(batch) > 1 else self._offline_encoder(),
-                                    [pres[i] for i in batch])
+            if self.backend == "trt" and len(batch) > 1:
+                results = self._run(self._batched_encoder(), [pres[i] for i in batch], batch_grid)
+            elif self.backend == "trt":
+                results = self._run(self._offline_encoder(), [pres[i] for i in batch])
             else:
                 seq = pres[batch[0]].new_zeros(len(batch), pres[batch[0]].size(1), pres[batch[0]].size(2))
                 for row, i in enumerate(batch):

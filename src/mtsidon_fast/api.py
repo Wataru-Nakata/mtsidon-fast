@@ -85,6 +85,10 @@ class MTSidon:
         self._diarizer = None
         self._silence = None
         self.stages: collections.Counter | None = None  # set to a Counter to collect seconds per stage (slower)
+        # A batch call restores an input of this many rows times frames (speakers x 20 ms frames) or more on
+        # its own: it fills a pass by itself, and mixing its rows with other inputs' only adds padding and
+        # masked kernels (8 speakers of 20 to 30 s were 2 % slower together than one by one).
+        self.alone_row_frames = 8000
 
     @contextlib.contextmanager
     def _stage(self, name: str):
@@ -208,6 +212,12 @@ class MTSidon:
         of them through the conditioner and the decoder together, in passes of rows of similar length."""
         if not self.conditioner.graphs:  # nothing is padded without graphs: one input at a time
             return [self._restore_once(*item) for item in items]
+        alone = {i for i, (_, target, _) in enumerate(items) if target.numel() >= self.alone_row_frames}
+        if alone:
+            together = self._restore_many([item for i, item in enumerate(items) if i not in alone]) \
+                if len(alone) < len(items) else []
+            together = iter(together)
+            return [self._restore_once(*item) if i in alone else next(together) for i, item in enumerate(items)]
         with self._stage("features"):
             features = [input_features(wave[None])[0] for wave, _, _ in items]
         rows = [(i, t, b) for i, (_, target, background) in enumerate(items) for t, b in zip(target, background)]
