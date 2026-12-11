@@ -9,6 +9,8 @@ It runs the released weights, with two ways to say who speaks when:
   finds the speakers.
 - `restore(audio, activities=...)` or `restore(audio, segments=...)`: the diarization is given, as frame-level
   activities or as segments (an RTTM file, for example). The diarizer is not loaded.
+- `separate_batch(audios)` and `restore_batch(audios, ...)`: the same for several inputs in one call, which is
+  what makes short inputs use the GPU ([Batches](#batches)).
 
 On one NVIDIA H200 it is about 6 to 12 times faster than MT-Sidon's public implementation, and it has an exact mode
 that reproduces that implementation to rounding.
@@ -55,6 +57,11 @@ result = model.separate(wave, 16000, speakers=3)  # samples and their rate; a kn
 # 2. the diarization is given
 result = model.restore("meeting.wav", segments=read_rttm("meeting.rttm"))
 result = model.restore(wave, 16000, activities=activities, frame_seconds=0.01)   # [speakers, frames] in [0, 1]
+
+# 3. several inputs in one call: a list of results, one per input
+results = model.separate_batch(["a.wav", "b.wav", "c.wav"])
+results = model.separate_batch(waves, 16000, speakers=[2, None, 1])   # a rate for all; a count per input or None
+results = model.restore_batch(waves, 16000, activities=[a, b, c], frame_seconds=0.01)
 ```
 
 ```bash
@@ -64,19 +71,95 @@ mtsidon-fast meeting.wav --out out/ --activities a.npy --frame-seconds 0.01
 mtsidon-fast meeting.wav --out out/ --exact               # float32 PyTorch throughout
 ```
 
-What the two calls do:
+What the calls do:
 
 - **`separate`**, inputs of at most 120 s: one pass. The detected speakers are the diarizer's channels with more
   than 1 s of activity above 0.5, the four most active if there are more, in order of arrival. If nobody is
   detected the most active channel is restored. With `speakers=N` the N most active channels are restored. These are
   the rules of the public implementation.
 - **`separate`**, longer inputs: one streaming diarizer pass over the recording, then 30 s windows, each restoring
-  the speakers detected in it. A diarizer channel names one speaker over the whole recording.
+  the speakers detected in it. A diarizer channel names one speaker over the whole recording: the streaming
+  pass keeps a cache of each speaker's frames. This was measured on two hours made of one AMI meeting repeated,
+  where a channel's activity in each repetition should be its activity in the first. For one meeting (7
+  repetitions, four speakers) every channel overlapped its first repetition by 0.90 to 0.98. For another (9
+  repetitions) two channels did by 0.93 to 0.98 and a third by 0.63 to 0.77, and a fourth speaker got a channel
+  only from the second repetition on, the same one in every repetition after. No channel changed its speaker.
+  The two hours took 12.5 and 13.0 s.
 - **`restore`**: every given speaker is restored. A speaker's background is the maximum over the other given
   speakers, and over `others=` (speakers that are present but not wanted). Inputs longer than 120 s are restored
   in 30 s windows, a speaker in the windows where it is active.
+- **`separate_batch`, `restore_batch`**: each input gets what the single call gives it, by the same rules. The
+  inputs of at most 120 s are restored together ([Batches](#batches)); longer ones, and every input in exact
+  mode, one at a time.
 
 Both return a `Result` (`tracks`, `sample_rate`, `speakers`, `probabilities`, `activities`, `nobody_detected`).
+
+## Batches
+
+A short input leaves most of the GPU idle, and a call has a fixed cost of about 7 ms (the first table: 4.7 % at
+3 s). The batch calls restore several inputs together. The diarizer takes 16 inputs to a pass. The rows of all the
+inputs, one per speaker, go through the conditioner and the decoder in passes of rows of similar length, the
+shorter ones padded and their padding masked. Which rows share a pass is chosen by cost: a pass has a fixed cost,
+and padding costs what it adds.
+
+<!-- tools/bench_batch.py (scripts/run_batch.sh bench), the job alone on its node -->
+| speakers per input (`speakers=N`) | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| **16 inputs of 3 to 10 s** | | | | | | | | |
+| one call per input, ms per input | 9.5 | 11.3 | 14.0 | 15.2 | 19.1 | 21.3 | 23.6 | 25.0 |
+| one batch call, ms per input | 5.0 | 7.9 | 10.6 | 13.0 | 16.2 | 18.9 | 21.5 | 24.2 |
+| speed-up | 1.90 | 1.43 | 1.32 | 1.17 | 1.18 | 1.13 | 1.10 | 1.04 |
+| utilization of the batch call | 14.7 % | 18.8 % | 20.8 % | 22.7 % | 22.9 % | 23.5 % | 24.1 % | 24.5 % |
+| **8 inputs of 20 to 30 s** | | | | | | | | |
+| one call per input, ms per input | 16.1 | 25.8 | 38.3 | 47.6 | 60.0 | 69.1 | 82.1 | 89.4 |
+| one batch call, ms per input | 13.7 | 24.5 | 35.9 | 46.3 | 58.6 | 69.1 | 81.5 | 88.5 |
+| speed-up | 1.17 | 1.05 | 1.07 | 1.03 | 1.02 | 1.00 | 1.01 | 1.01 |
+| utilization of the batch call | 22.0 % | 24.6 % | 25.2 % | 26.0 % | 25.7 % | 26.2 % | 25.9 % | 27.3 % |
+
+Windows of an AMI meeting, each of a different length, built-in diarizer included, in steady state: the same batch
+repeated, the median of the runs. No convolution left its TensorRT engine, and every input got the speakers its
+single call gave it.
+
+- **Where the gain is.** With one speaker and 3 to 10 s, per input: the diarizer 2.3 → 0.8 ms, the conditioner
+  3.1 → 1.5 ms, the decoder 3.0 → 1.6 ms. The more rows an input has by itself, the less there is to share: from
+  about four speakers of 20 to 30 s a single call already fills its passes, and the batch call is the single call
+  (1.00 to 1.03). A batch call restores an input of 8000 rows × frames or more (eight speakers of 20 s) on its own,
+  since mixing its rows with other inputs' only added padding and masked kernels.
+- **Detected speakers.** 16 windows of 3 to 10 s with the speakers the diarizer finds: 5.8 against 9.8 ms per
+  input (1.70). 8 windows of 20 to 30 s: 23.9 against 25.2 ms (1.06). 16 inputs of 3 to 30 s with 1 to 8 speakers
+  mixed: 33.0 against 33.7 ms (1.02).
+- **LibriSpeech**, 64 utterances of 4 to 18 s, one speaker: 9.8 ms per input by single calls, and 6.5, 6.1 and
+  5.7 ms at 8, 16 and 64 per call (1.51, 1.62 and 1.74 times; 1300 to 1490 times real time; utilization 15.8, 16.9
+  and 18.1 % against 10.4 %).
+- **The headline figure does not move.** 120 s and 4 speakers stay at about 28 %: such an input fills the GPU by
+  itself, and a batch of them runs one after the other.
+
+**A corpus, from a new process.** The table above is the steady state. A corpus of many lengths also pays for
+the shapes it meets: 1000 LibriSpeech utterances of 4 to 18 s (8373 s of audio, one speaker each, speakers
+detected), in the corpus's order, engines already built.
+
+<!-- tools/bench_corpus.py (scripts/run_batch.sh corpus), the job alone on its node -->
+| | all 1000 | the first 200 | the last 200, per input |
+|---|---|---|---|
+| one call per input | 18.1 s | 9.0 s | 10.9 ms |
+| 16 per call | 15.3 and 16.7 s (two runs) | 7.5 s | 8.5 ms |
+| 64 per call | 15.6 s | 8.8 s | 7.7 ms |
+| sorted by length, 16 per call | 14.3 s | 3.7 s | |
+| sorted by length, 64 per call | 13.7 s | 3.7 s | |
+
+In the corpus's order about half of the time goes to the first 200 inputs. The batch calls keep meeting new shapes for longer
+(49 to 58 graphs after 1000 inputs against 30 for single calls), and a call that meets some took up to 2.2 s,
+which is the difference between the two runs at 16 per call. Sorting the corpus by length before cutting it into
+batches lowers the total, because neighbours then share shapes and the first calls meet few of them. After 800
+inputs the batch calls run at 1000 to 1120 times real time, single calls at 760 to 780.
+
+**Agreement with the single calls.** With the three networks in float32 (graphs, engines and batching as in the
+default mode), on 12 inputs of 3 to 30 s: the same speakers, the diarizer's probabilities within 4e-7, and
+waveforms at 83 dB or more (a median of 92 to 93 dB). In the default mode a batch result is a median of 35 dB from the
+single call's, as far as the default mode is from exact mode: half precision rounds differently in a pass of
+another shape. On the 200 utterances and 200 mixtures of [Accuracy](#accuracy), through `separate_batch`: 1.69 % and
+2.05 % at 16 per call (one transcript of the 400 differs from the single calls'), 1.69 % and 2.06 % at 64 per call
+(none differs), against 1.69 % and 2.06 % by single calls. Similarity is 0.985 and 0.980 in all three.
 
 ## Where the time goes, and what removes it
 
@@ -259,13 +342,23 @@ Choices made on these measurements:
 - On the 200 utterances above (each a different length) the steady rate was 449 times real time, and 46 with the
   first calls included. On the 200 mixtures: 518 and 206. `compile=False` skips the compilation, for 1 to 15 ms
   more per call.
+- The batch calls have more shapes to meet (rows × frames of each pass), so they take longer to reach their
+  steady state: see the corpus measurement under [Batches](#batches). The diarizer's engine for several inputs is
+  built on the first batch call, once, and a shape's first pass through it costs about 160 ms, against 10 to 20 ms
+  afterwards. For that reason its passes use few shapes (2, 4, 8 or 16 rows; 12 lengths).
 
 ## Limits
 
 - The target-speaker mode of MT-Sidon's public inference, which picks a speaker from an enrollment utterance, is
   not here.
-- One input per call: inputs are not batched together. A short input therefore uses a few percent of the GPU (the
-  first table), whatever is done inside the call.
+- A single call uses a few percent of the GPU on a short input (the first table), whatever is done inside it:
+  that is what the batch calls are for. They do not help inputs that fill the GPU alone (from about four speakers
+  of 20 to 30 s), and inputs longer than 120 s are restored one at a time.
+- At most 256 CUDA graphs keep their tensors (`conditioner.max_graphs`; a benchmark of every speaker count held
+  135, with 4.9 GB allocated and 7.8 GB reserved). Beyond that the least recently used graph gives up its tensors
+  but its graph object is kept until the model goes: after a graph was destroyed, replays of other graphs failed
+  (a CUDA launch failure, PyTorch 2.14 with CUDA 13; the cause was not found, and no run that kept the objects
+  failed).
 - The fixed cost of a call (about 7 ms, of which the diarizer 2 ms and a decode 1.5 ms) is what is left on short
   inputs. Removing the decoder's part needs fixed decoder shapes, and padding a latent changes the end of the
   waveform.
@@ -279,14 +372,20 @@ Choices made on these measurements:
 
 ```bash
 uv sync
-uv run pytest                      # tests/test_gpu.py needs a GPU, and MTSIDON_FAST_MODEL for the model test
+uv run pytest                      # tests/test_gpu.py needs a GPU; MTSIDON_FAST_MODEL and MTSIDON_FAST_AMI for the model tests
 ```
 
 - `tools/reference_dump.py` runs the public implementation (in its own environment) on the inputs of
   `tools/cases.py` and stores every stage. `tools/parity.py` compares this package with the dumps, stage by stage,
   times it and reports the utilization.
-- `tools/quality.py`: the word error rates and similarities above. `tools/smoke.py`: the command line, long
-  inputs with a given diarization and the download from the Hub, end to end.
+- `tools/quality.py`: the word error rates and similarities above (`--batch N`: through the batch calls).
+  `tools/smoke.py`: the command line, long inputs with a given diarization and the download from the Hub, end to
+  end.
+- `tools/bench_batch.py`: the batch calls against the single calls for every speaker count, and with `--check`
+  their agreement in float32. `tools/bench_corpus.py`: a corpus in its order, segment by segment.
+  `tools/probe_long.py` and `tools/probe_stream.py`: recordings of hours (where each speaker's channel is, and
+  the streaming diarizer against a waveform handed over from the CPU). `tools/probe_graph_pool.py`: CUDA graphs
+  that share a memory pool, one destroyed.
 - `tools/bench_conditioner.py`, `tools/bench_decoder.py`, `tools/bench_matmul.py`, `tools/profile_conditioner.py`:
   the conditioner by shape and by kernel, the decoder's backends, the matrix-product ceiling.
 - `tools/probe_*.py`: the measurements behind the choices above (the decoder operation by operation and as whole
