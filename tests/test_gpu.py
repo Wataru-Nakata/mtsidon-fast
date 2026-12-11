@@ -87,15 +87,19 @@ def test_graph_replay_on_padded_shapes():
     m = MTSidon.from_pretrained(MODEL, diarizer=None, dtype="float32", decoder_backend="torch", compile=False)
     conditioner = m.conditioner
     generator = torch.Generator(device="cuda").manual_seed(0)
-    for rows, frames in ((3, 333), (1, 61), (2, 1501)):
+    for rows, frames in ((3, 333), (1, 61), (2, 1501), (3, 801)):  # the last: passed as 2 rows and 1
         features = torch.randn(rows, frames, conditioner.width, device="cuda", generator=generator)
         target = (torch.rand(rows, frames, device="cuda", generator=generator) > 0.5).float()
         background = (torch.rand(rows, frames, device="cuda", generator=generator) > 0.5).float()
         conditioner.graphs = True
         assert conditioner._bucket(rows, frames) != (rows, frames)
+        conditioner.flops = 0
         replayed = conditioner(features, target, background)
+        counted = conditioner.flops
+        conditioner.flops = 0
         conditioner.graphs = False
         eager = conditioner(features, target, background)
+        assert counted == conditioner.flops  # the same work counted, however the rows are passed
         assert replayed.shape == eager.shape == (rows, frames, 32)
         error = (replayed - eager).abs().max() / eager.abs().max()
         assert error < 1e-3, (rows, frames, float(error))

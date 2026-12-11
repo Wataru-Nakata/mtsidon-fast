@@ -28,12 +28,15 @@ class Conditioner:
     mean, var: the latent statistics. dtype: the precision of the pass (the result is float32). graphs=False runs
     each call eagerly at its own shape; compile=False leaves the layers uncompiled. Rows are passed
     `rows_for(frames)` at a time: `row_buckets[-1]` for sequences of at most `long_frames` frames, at most
-    `long_rows` for longer ones (the attention's memory grows with rows * frames^2)."""
+    `long_rows` for longer ones (the attention's memory grows with rows * frames^2). A row count between two
+    buckets is passed as the bucket below it and the rest when there are at least `split_frames` frames, where the
+    padding rows would cost more than a second pass (6 rows of 1500 frames: 41.6 ms against 47.2 ms as 8)."""
 
     def __init__(self, model: nn.Module, kernels: nn.Module, readout: nn.Module, mean: Tensor, var: Tensor, *,
                  dtype: torch.dtype = torch.float16, device: torch.device | str = "cuda", graphs: bool = True,
                  compile: bool = True, fast_kernels: bool = True, frame_step: int = 25,
-                 row_buckets=(1, 2, 4, 8), long_frames: int = 1500, long_rows: int = 4, max_graphs: int = 24):
+                 row_buckets=(1, 2, 4, 8), long_frames: int = 1500, long_rows: int = 4, max_graphs: int = 24,
+                 split_frames: int = 750):
         self.device = torch.device(device)
         self.dtype = dtype
         model = model.eval().requires_grad_(False)
@@ -59,6 +62,7 @@ class Conditioner:
         self.row_buckets = sorted(set(row_buckets))
         self.long_frames, self.long_rows = long_frames, long_rows
         self.max_graphs = max_graphs
+        self.split_frames = split_frames
         self.width = self.model.config.feature_projection_input_dim
         self._graphs: collections.OrderedDict = collections.OrderedDict()
         self._pool = None
@@ -135,10 +139,13 @@ class Conditioner:
         if rows > most:
             return torch.cat([self(features[a:a + most], target[a:a + most], background[a:a + most])
                               for a in range(0, rows, most)])
+        bucket, padded = self._bucket(rows, frames)
+        if self.graphs and bucket > rows and padded >= self.split_frames:
+            part = max(size for size in self.row_buckets if size <= rows)
+            return torch.cat([self(features[a:b], target[a:b], background[a:b]) for a, b in ((0, part), (part, rows))])
         self.flops += conditioner_flops(*self.work, rows, frames)
         if not self.graphs:
             return self._forward(features, target, background, None)
-        bucket, padded = self._bucket(rows, frames)
         graph, buffers, output = self._entry(bucket, padded)
         static_features, static_target, static_background, mask = buffers
         static_features[:rows, :frames].copy_(features)
