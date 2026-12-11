@@ -13,6 +13,8 @@ for step in "${steps[@]}"; do
         tests) $PY -m pytest -q --tb=short tests 2>&1 | tail -n 60 || status=1 ;;
         check) $PY tools/bench_batch.py --out "$OUT" --check || { status=1; echo "$(date -Is) check failed"; } ;;
         bench) $PY tools/bench_batch.py --out "$OUT" || { status=1; echo "$(date -Is) bench failed"; } ;;
+        bench_keep)  # no graph is dropped
+            $PY tools/bench_batch.py --out "$OUT" --max-graphs 100000 || { status=1; echo "$(date -Is) bench failed"; } ;;
         quality)
             for run in "fast" "batch16 --batch 16" "batch64 --batch 64"; do
                 # shellcheck disable=SC2086

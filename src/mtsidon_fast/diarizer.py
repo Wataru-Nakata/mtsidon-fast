@@ -20,7 +20,16 @@ from .audio import FEATURE_RATE, SR, resample, scale_peak
 
 OFFLINE_FRAMES = 1504  # encoder frames (80 ms) of the longest offline input, 120 s, rounded up
 BATCH_ROWS = 16  # offline_many: the most inputs in one encoder pass
-BATCH_FRAMES = 3008  # and the most encoder frames in it, padding included
+BATCH_FRAMES = 8192  # and the most encoder frames in it, padding included
+ROW_BUCKETS = (1, 2, 4, 8, 16)  # an encoder pass is padded to one of these row counts
+MAX_CONTEXTS = 64  # TensorRT execution contexts kept, one per input shape
+
+
+def grid(frames: int) -> int:
+    """The length an engine pass of up to `frames` encoder frames is padded to (the padding is masked): a
+    limited set of lengths, so that the shapes of earlier inputs come back."""
+    step = 16 if frames <= 256 else 32 if frames <= 512 else 64 if frames <= 1024 else 128
+    return min(OFFLINE_FRAMES, step * -(-frames // step))
 
 
 class Diarizer:
@@ -68,12 +77,41 @@ class Diarizer:
             raise ValueError("the offline pass takes inputs of at most 120 s")
         return pre
 
+    def _run(self, encoder, pres: list[Tensor]) -> list[Tensor]:
+        """The engine on pre-encoded inputs [1, t, d] in one pass -> per input, probabilities [t10, n_spk].
+
+        The inputs are padded to grid() of the longest and to a row count of ROW_BUCKETS, the padding masked, and
+        the pass runs through an execution context kept for that shape: TensorRT spends several milliseconds on
+        a context whose input shape changed, more than the pass itself takes, and inputs rarely repeat a length.
+        (`contexts` and `graph_mode` are how nemotron_diar_trt's TrtEncoder gives a CUDA graph a context of its
+        own; here they give one to a shape.)"""
+        frames = [pre.size(1) for pre in pres]
+        rows = next(size for size in ROW_BUCKETS if size >= len(pres))
+        seq = pres[0].new_zeros(rows, grid(max(frames)), pres[0].size(2))
+        for row, pre in enumerate(pres):
+            seq[row, :pre.size(1)] = pre[0]
+        lengths = torch.full((rows,), seq.size(1), dtype=torch.int32, device=seq.device)  # unused rows: whole
+        lengths[:len(pres)] = torch.tensor(frames, dtype=torch.int32, device=seq.device)
+        key, contexts = tuple(seq.shape[:2]), encoder.contexts
+        if key in contexts:
+            contexts[key] = contexts.pop(key)  # the most recently used last
+        elif len(contexts) >= MAX_CONTEXTS:
+            torch.cuda.synchronize(self.device)  # a context's work must have ended before it is destroyed
+            del contexts[next(iter(contexts))]
+        encoder.graph_mode = key
+        try:
+            probabilities = encoder(seq, lengths)
+        finally:
+            encoder.graph_mode = None
+        upsample = self.model.cfg.upsample
+        return [probabilities[row, :t * upsample].float() for row, t in enumerate(frames)]
+
     @torch.no_grad()
     def offline(self, wave: Tensor) -> Tensor:
         """A prepared waveform [N] at 24 kHz (at most 120 s) -> probabilities [t10, n_spk] (float32)."""
         pre = self._pre_encode(wave)
         if self.backend == "trt":
-            return self._offline_encoder()(pre)[0].float()
+            return self._run(self._offline_encoder(), [pre])[0]
         return self.model.head(self.model.encoder(pre))[0].float()
 
     def _batched_encoder(self):
@@ -89,58 +127,34 @@ class Diarizer:
         return self._batched
 
     @torch.no_grad()
-    def offline_many(self, waves: list[Tensor], slack: int = 12) -> list[Tensor]:
+    def offline_many(self, waves: list[Tensor]) -> list[Tensor]:
         """offline() for several inputs: each input's front end alone, then the encoder on inputs of similar
-        length together (at most `slack` encoder frames or a fifth shorter), the shorter ones padded and their
-        padding masked. With backend "trt" this uses an engine of its own (up to 16 inputs), built on first
-        use."""
+        length together (a quarter shorter than the pass at most), the shorter ones padded and their padding
+        masked. With backend "trt" this uses an engine of its own (up to 16 inputs), built on first use."""
         pres = [self._pre_encode(wave) for wave in waves]
         order = sorted(range(len(pres)), key=lambda i: -pres[i].size(1))
         out: list = [None] * len(pres)
         upsample = self.model.cfg.upsample
         start = 0
         while start < len(order):
-            longest = pres[order[start]].size(1)
+            longest = grid(pres[order[start]].size(1))
             most = max(1, min(BATCH_ROWS, BATCH_FRAMES // longest))
             stop = start + 1
             while (stop < len(order) and stop - start < most
-                   and longest - pres[order[stop]].size(1) <= max(slack, longest // 5)):
+                   and longest - pres[order[stop]].size(1) <= max(32, longest // 4)):
                 stop += 1
             batch = order[start:stop]
-            seq = pres[batch[0]].new_zeros(len(batch), longest, pres[batch[0]].size(2))
-            for row, i in enumerate(batch):
-                seq[row, :pres[i].size(1)] = pres[i][0]
-            lengths = torch.tensor([pres[i].size(1) for i in batch], dtype=torch.int32, device=self.device)
             if self.backend == "trt":
-                probabilities = self._batched_encoder()(seq, lengths)
+                results = self._run(self._batched_encoder() if len(batch) > 1 else self._offline_encoder(),
+                                    [pres[i] for i in batch])
             else:
+                seq = pres[batch[0]].new_zeros(len(batch), pres[batch[0]].size(1), pres[batch[0]].size(2))
+                for row, i in enumerate(batch):
+                    seq[row, :pres[i].size(1)] = pres[i][0]
+                lengths = torch.tensor([pres[i].size(1) for i in batch], dtype=torch.int32, device=self.device)
                 probabilities = self.model.head(self.model.encoder(seq, lengths), lengths)
-            for row, i in enumerate(batch):
-                out[i] = probabilities[row, :pres[i].size(1) * upsample].float()
+                results = [probabilities[row, :pres[i].size(1) * upsample].float() for row, i in enumerate(batch)]
+            for i, result in zip(batch, results):
+                out[i] = result
             start = stop
         return out
-
-    def _streamer(self):
-        if self._streaming is None:
-            from nemotron_diar_trt.api import Diarizer as Streaming
-            from nemotron_diar_trt.config import StreamingConfig
-            from nemotron_diar_trt.trt import BuildOptions, TrtEncoder, ensure_engine, max_seq_len
-
-            streaming = StreamingConfig()
-            encode, longest = None, max_seq_len(streaming)
-            if self.backend == "trt":
-                head = self.dtype != "float32"
-                options = BuildOptions(dtype=self.dtype, head=head, max_len=longest, opt_len=longest)
-                engine = ensure_engine(self.model, self.tag, options, Path(self.cache) / "diarizer", self.rebuild)
-                cfg = self.model.cfg
-                encode = TrtEncoder(engine, cfg.upsample, cfg.n_spk, None if head else self.model.head)
-            self._streaming = Streaming(self.model, streaming, encode, False, True,
-                                        longest if self.backend == "trt" else None)
-        return self._streaming
-
-    @torch.no_grad()
-    def streaming(self, wave: Tensor) -> Tensor:
-        """A prepared waveform [N] at 24 kHz of any length -> probabilities [t10, n_spk] (float32, on the device).
-        The 16 kHz signal is scaled to a peak of 0.9, as MT-Sidon's public inference does for long recordings."""
-        wave16 = scale_peak(resample(wave.to(self.device).float(), SR, FEATURE_RATE))
-        return torch.from_numpy(self._streamer().probabilities(wave16)).to(self.device)
