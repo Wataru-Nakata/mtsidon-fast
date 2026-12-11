@@ -32,7 +32,7 @@ for step in "${steps[@]}"; do
             rm -rf "$scratch" ;;
         corpus)  # a corpus in its order: the cost before shapes have repeated
             for run in "single" "batch16 --batch 16" "batch64 --batch 64" "batch16_stages --batch 16 --stages" \
-                       "single_stages --stages"; do
+                       "sorted16 --batch 16 --sort" "sorted64 --batch 64 --sort" "sorted_single --sort"; do
                 # shellcheck disable=SC2086
                 $PY tools/bench_corpus.py --out "$OUT" --name $run 2>&1 | grep "^{\|CORPUS DONE\|Error" | cut -c1-600 \
                     || { status=1; echo "$(date -Is) corpus $run failed"; }

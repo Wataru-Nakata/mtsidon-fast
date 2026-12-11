@@ -32,6 +32,7 @@ def main():
     parser.add_argument("--utterances", type=int, default=1000)
     parser.add_argument("--segment", type=int, default=200, help="utterances per reported segment")
     parser.add_argument("--stages", action="store_true", help="also time the stages (synchronizes: slower)")
+    parser.add_argument("--sort", action="store_true", help="the corpus sorted by length, as a caller can do")
     args = parser.parse_args()
 
     import soundfile as sf
@@ -40,6 +41,8 @@ def main():
 
     items = utterances(Path(args.librispeech), args.utterances)
     waves = [torch.from_numpy(sf.read(str(u["path"]), dtype="float32")[0]) for u in items]
+    if args.sort:
+        waves.sort(key=lambda w: w.numel())
     m = MTSidon.from_pretrained(args.model, diarizer=args.diarizer, **json.loads(args.options))
     m.separate(waves[0][:16000 * 3], 16000)  # engines
     rows = []

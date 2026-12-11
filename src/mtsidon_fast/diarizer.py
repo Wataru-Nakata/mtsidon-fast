@@ -48,6 +48,9 @@ class Diarizer:
         self._offline = None
         self._batched = None
         self._streaming = None
+        self.context_after = 2
+        self._shapes: set = set()
+        self._shapes_seen: dict = {}
 
     @property
     def tag(self) -> str:
@@ -82,6 +85,8 @@ class Diarizer:
         The inputs are padded to grid() of the longest and to a row count of ROW_BUCKETS, the padding masked, and
         the pass runs through an execution context kept for that shape: TensorRT spends several milliseconds on
         a context whose input shape changed, more than the pass itself takes, and inputs rarely repeat a length.
+        A shape gets its context at its `context_after`-th pass: making one costs many passes, and a corpus has
+        shapes that come once. Until then it runs on the context all such shapes share.
         (`contexts` and `graph_mode` are how nemotron_diar_trt's TrtEncoder gives a CUDA graph a context of its
         own; here they give one to a shape.)"""
         frames = [pre.size(1) for pre in pres]
@@ -91,7 +96,13 @@ class Diarizer:
             seq[row, :pre.size(1)] = pre[0]
         lengths = torch.full((rows,), seq.size(1), dtype=torch.int32, device=seq.device)  # unused rows: whole
         lengths[:len(pres)] = torch.tensor(frames, dtype=torch.int32, device=seq.device)
-        encoder.graph_mode = tuple(seq.shape[:2])  # the grid allows about 40 lengths: every context is kept
+        key = (id(encoder), *seq.shape[:2])
+        if key not in self._shapes and self._shapes_seen.get(key, 0) + 1 < self.context_after:
+            self._shapes_seen[key] = self._shapes_seen.get(key, 0) + 1
+        else:
+            self._shapes.add(key)
+            self._shapes_seen.pop(key, None)
+            encoder.graph_mode = tuple(seq.shape[:2])  # the grid allows about 40 lengths: every context is kept
         try:
             probabilities = encoder(seq, lengths)
         finally:
