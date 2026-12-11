@@ -175,4 +175,10 @@ class Diarizer:
         """A prepared waveform [N] at 24 kHz of any length -> probabilities [t10, n_spk] (float32, on the device).
         The 16 kHz signal is scaled to a peak of 0.9, as MT-Sidon's public inference does for long recordings."""
         wave16 = scale_peak(resample(wave.to(self.device).float(), SR, FEATURE_RATE))
-        return torch.from_numpy(self._streamer().probabilities(wave16)).to(self.device)
+        streamer = self._streamer()
+        if wave16.is_cuda:
+            # The streaming diarizer works on a CUDA stream of its own, which does not wait for this one: it
+            # would read the waveform before the resampling has written it (seen on recordings of half an
+            # hour and more as wrong activities for the first 600 s, the first piece of its features).
+            torch.cuda.current_stream(wave16.device).synchronize()
+        return torch.from_numpy(streamer.probabilities(wave16)).to(self.device)
