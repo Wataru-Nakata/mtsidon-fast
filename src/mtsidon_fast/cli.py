@@ -25,6 +25,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--frame-seconds", type=float, default=0.02, help="frame period of --activities")
     parser.add_argument("--model", default="sarulab-speech/MT-Sidon", help="release directory or Hugging Face repo")
     parser.add_argument("--diarizer", default="nvidia/Nemotron-3-Diarization", help=".nemo file, directory or repo")
+    parser.add_argument("--no-refresh-cache", dest="refresh_cache", action="store_false", default=None,
+                        help="use the original diarizer cache on recordings longer than 120 s")
     parser.add_argument("--exact", action="store_true",
                         help="float32 PyTorch throughout: the computation of MT-Sidon's public implementation")
     parser.add_argument("--dtype", default="float16", choices=("float16", "bfloat16", "float32"),
@@ -46,7 +48,8 @@ def main(argv: list[str] | None = None) -> None:
 
     options = dict(dtype="float32", decoder_backend="torch", diarizer_backend="torch", graphs=False, compile=False,
                    fast_kernels=False) if args.exact else dict(dtype=args.dtype)
-    model = MTSidon.from_pretrained(args.model, diarizer=args.diarizer, **options)
+    model = MTSidon.from_pretrained(args.model, diarizer=args.diarizer, refresh_cache=args.refresh_cache,
+                                     **options)
     args.out.mkdir(parents=True, exist_ok=True)
     for path in args.inputs:
         t0 = time.perf_counter()

@@ -95,6 +95,19 @@ What the calls do:
 
 Both return a `Result` (`tracks`, `sample_rate`, `speakers`, `probabilities`, `activities`, `nobody_detected`).
 
+### Speaker continuity on long recordings
+
+With a compatible `nemotron-diar-trt`, the streaming pass gives recent clear speech extra weight when
+all eight speaker channels are represented in the cache. For each such active channel, the strongest
+older examples (up to 16 by default) also get a bonus to help with returning speakers. Labels can
+still drift at chunk boundaries. The 30 s restoration windows, the single-pass path up to 120 s and the
+activities supplied to `restore` are unchanged.
+
+`MTSidon.from_pretrained(..., refresh_cache=True)` requires this feature. The default (`None`) enables
+it when available and warns on first streaming use if an older dependency is installed. Pass
+`refresh_cache=False` or `--no-refresh-cache` to reproduce the original cache selection used in the
+measurements here. Match this setting in both implementations when checking exact mode.
+
 ## Batches
 
 A short input leaves most of the GPU idle, and a call has a fixed cost of about 7 ms (the first table: 4.7 % at
