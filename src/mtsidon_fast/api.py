@@ -111,7 +111,7 @@ class MTSidon:
                         diarizer_backend: str = "trt", diarizer_dtype: str = "float16", graphs: bool = True,
                         compile: bool = True, fast_kernels: bool = True, revision: str | None = None,
                         rebuild: bool = False, output_device: str = "cpu",
-                        decoder_options: dict | None = None) -> MTSidon:
+                        decoder_options: dict | None = None, refresh_cache: bool | None = None) -> MTSidon:
         """path_or_repo: an MT-Sidon release directory or Hugging Face repo id. diarizer: the Nemotron-3-Diarization
         .nemo file, its directory or repo id; it is loaded when separate() or diarize() first needs it.
 
@@ -120,6 +120,9 @@ class MTSidon:
         first use, with a fused Triton kernel per Snake activation; the default), "trt" (one TensorRT engine of the
         whole decoder, float16 by default) or "torch" (float32 by default). decoder_options: further arguments
         of mtsidon_fast.decoder.WaveDecoder, e.g. {"engines": False} for cuDNN convolutions only. diarizer_backend "trt" or "torch", diarizer_dtype "float16" (default) or "float32".
+        refresh_cache: on long recordings, favor recent clean speech when all diarizer channels are in use.
+        None (default) enables this with supported nemotron-diar-trt versions. True requires support.
+        False reproduces the original cache. Offline and externally supplied activities are unaffected.
         graphs: replay the conditioner pass from CUDA graphs. compile: torch.compile each w2v-BERT layer.
         fast_kernels: the w2v-bert-fast attention and convolution kernels. With dtype="float32",
         decoder_backend="torch", diarizer_backend="torch", graphs=False, compile=False, fast_kernels=False the
@@ -143,7 +146,7 @@ class MTSidon:
         decoder = WaveDecoder(module.to(device), backend=decoder_backend, dtype=decoder_dtype, cache=cache_dir(),
                               tag=f"decoder-{digest(decoder_state)}", rebuild=rebuild, **(decoder_options or {}))
         options = {"path": diarizer, "backend": diarizer_backend, "dtype": diarizer_dtype, "device": device,
-                   "cache": cache_dir(), "rebuild": rebuild}
+                   "cache": cache_dir(), "rebuild": rebuild, "refresh_cache": refresh_cache}
         return cls(directory, cfg, conditioner, decoder, options, output_device)
 
     # ---- the diarizer ----

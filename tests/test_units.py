@@ -131,3 +131,36 @@ def test_chunked_decoding(frames):
     assert pieces.shape == (2, frames * HOP)
     assert torch.allclose(pieces[:, :whole.size(-1)], whole, atol=1e-5)
     assert pieces[:, whole.size(-1):].abs().max() == 0
+
+
+def test_streaming_cache_option(monkeypatch):
+    from types import SimpleNamespace
+
+    from nemotron_diar_trt import checkpoint, config
+
+    from mtsidon_fast.diarizer import Diarizer
+
+    model = SimpleNamespace(frontend=SimpleNamespace(window=torch.empty(0)))
+    monkeypatch.setattr(checkpoint, "resolve_nemo", lambda path: path)
+    monkeypatch.setattr(checkpoint, "load_model", lambda path, device: model)
+
+    def get(option):
+        d = Diarizer("unused", backend="torch", device="cpu", refresh_cache=option)
+        assert d._streamer() is d._streamer()
+        return d._streamer().streaming
+
+    if hasattr(config.StreamingConfig, "refresh_cache"):
+        assert get(None).refresh_cache and get(True).refresh_cache
+        assert not get(False).refresh_cache
+
+    # Older pinned versions still support the original cache. An explicit
+    # request for refresh must never be silently ignored.
+    import dataclasses
+    fields = dataclasses.asdict(config.StreamingConfig())
+    fields.pop("refresh_cache", None)
+    monkeypatch.setattr(config, "StreamingConfig", lambda: SimpleNamespace(**fields))
+    with pytest.warns(RuntimeWarning, match="original speaker cache"):
+        get(None)
+    with pytest.raises(RuntimeError, match="requires nemotron-diar-trt"):
+        get(True)
+    assert get(False) == SimpleNamespace(**fields)

@@ -11,6 +11,7 @@ for sequences of up to 120 s.
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import torch
@@ -44,7 +45,8 @@ class Diarizer:
     PyTorch model's to rounding; float16 is faster and less exact). backend "torch": the PyTorch model in fp32."""
 
     def __init__(self, path: str | Path, *, backend: str = "trt", dtype: str = "float32",
-                 device: torch.device | str = "cuda", cache: Path | None = None, rebuild: bool = False):
+                 device: torch.device | str = "cuda", cache: Path | None = None, rebuild: bool = False,
+                 refresh_cache: bool | None = None):
         from nemotron_diar_trt.checkpoint import load_model, resolve_nemo
 
         if backend not in ("trt", "torch"):
@@ -53,6 +55,7 @@ class Diarizer:
         self.model = load_model(self.path, device=device)
         self.backend, self.dtype, self.cache, self.rebuild = backend, dtype, cache, rebuild
         self.device = torch.device(device)
+        self.refresh_cache = refresh_cache
         self._offline = None
         self._batched = None
         self._streaming = None
@@ -165,7 +168,16 @@ class Diarizer:
             from nemotron_diar_trt.config import StreamingConfig
             from nemotron_diar_trt.trt import BuildOptions, TrtEncoder, ensure_engine, max_seq_len
 
-            streaming = StreamingConfig()
+            if hasattr(StreamingConfig, "refresh_cache"):
+                streaming = StreamingConfig(refresh_cache=self.refresh_cache is not False)
+            else:
+                # An existing lockfile may still pin the original streaming implementation.
+                if self.refresh_cache is True:
+                    raise RuntimeError("refresh_cache=True requires nemotron-diar-trt with cache refresh support")
+                if self.refresh_cache is None:
+                    warnings.warn("Using the original speaker cache. Upgrade nemotron-diar-trt to enable "
+                                  "refresh on long recordings.", RuntimeWarning, stacklevel=2)
+                streaming = StreamingConfig()
             encode, longest = None, max_seq_len(streaming)
             if self.backend == "trt":
                 head = self.dtype != "float32"
